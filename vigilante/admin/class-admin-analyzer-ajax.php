@@ -136,9 +136,23 @@ trait Vigilante_Admin_Analyzer_Ajax {
             'email_on_regression' => (bool) $email_regress,
         );
 
-        $this->settings->update_section( 'security_analyzer', $section );
+        // Through the screen's context since 3.1.0: on a migrated network these
+        // are network settings, changed from the network admin only, and a
+        // refused write leaves the schedule as it was instead of answering
+        // that it was saved.
+        $options                      = Vigilante_Settings::get_stored( array() );
+        $options['security_analyzer'] = $section;
+        $this->store_from_screen( $options );
+        $this->settings->clear_cache();
 
-        // Keep the cron schedule in sync with the toggle.
+        $stored = Vigilante_Settings::last_store_report();
+        if ( ! empty( $stored['refused'] ) ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ), 403 );
+        }
+
+        // Keep the cron schedule in sync with the toggle. On a network that
+        // works as one, the main site's daily pass does it on the other sites
+        // (Vigilante_Network_Tasks::site_work()).
         $hook = 'vigilante_analyzer_weekly_scan';
         if ( $weekly_enabled ) {
             if ( ! wp_next_scheduled( $hook ) ) {

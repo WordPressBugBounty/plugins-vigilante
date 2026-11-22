@@ -30,6 +30,13 @@ class Vigilante_Database {
     const DB_VERSION_OPTION = 'vigilante_db_version';
 
     /**
+     * Characters of the username column of the login attempts table
+     *
+     * @since 3.1.0
+     */
+    const LOGIN_NAME_LENGTH = 60;
+
+    /**
      * Records that the destructive part of the 2.11.0 migration already ran.
      *
      * A marker of its own, not a point on the version chain, because what it
@@ -850,12 +857,202 @@ class Vigilante_Database {
     // =========================================================================
 
     /**
-     * Check if login attempts table exists
+     * Whether a site's login attempts table exists, by table name, for this request
+     *
+     * @since 3.1.0
+     *
+     * @var array<string,bool>
+     */
+    private static $counter_tables = array();
+
+    /**
+     * Option that marks a site whose live lockouts were copied to the network table
+     *
+     * @since 3.1.0
+     */
+    const LOCKOUTS_MOVED_OPTION = 'vigilante_lockouts_moved';
+
+    /**
+     * The table the login attempts and lockouts are counted in (B146)
+     *
+     * On a single site, this site's table, as always. On a network, the main
+     * site's table of the main network, because the accounts and the login
+     * cookie belong to the whole network: until 3.0.x each site counted in its
+     * own table, so an address that was locked out on the main site after five
+     * attempts got five more on each subsite, against the same accounts
+     * (reproduced on 19 Nov 2026 in a subdirectory network, PLAN 4.4). The
+     * schema is the same on every site, and the unique key on ip_address and
+     * username adds up the attempts of every site in one row.
+     *
+     * When the main site has no table, because Vigilant is not active there,
+     * each site counts in its own, as in 3.0.x (PLAN 4.4, condition 2). The
+     * first time a subsite counts in the main site's table, its live lockouts
+     * are copied there (move_lockouts_to_counter()), so updating does not lift
+     * a lockout in progress.
+     *
+     * Only the counting and the lockouts use it. Creating and dropping tables
+     * keep get_login_attempts_table(), this site's own.
+     *
+     * @since 3.1.0
+     *
+     * @return string Full table name.
+     */
+    public function get_login_counter_table() {
+        $own = $this->get_login_attempts_table();
+
+        if ( ! is_multisite() ) {
+            return $own;
+        }
+
+        $main = $this->wpdb->get_blog_prefix( (int) get_main_site_id( (int) get_main_network_id() ) ) . $this->login_attempts_table;
+
+        if ( $main === $own ) {
+            return $own;
+        }
+
+        if ( ! isset( self::$counter_tables[ $main ] ) ) {
+            self::$counter_tables[ $main ] = $this->table_present( $main );
+
+            if ( self::$counter_tables[ $main ] ) {
+                $this->move_lockouts_to_counter( $own, $main );
+            }
+        }
+
+        return self::$counter_tables[ $main ] ? $main : $own;
+    }
+
+    /**
+     * Whether the attempts of this site are counted in another site's table, the network one
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    public function login_counter_is_network() {
+        return $this->get_login_counter_table() !== $this->get_login_attempts_table();
+    }
+
+    /**
+     * Whether the attempts counted here are the whole network's, on any site of it
+     *
+     * login_counter_is_network() on a subsite, and on the main site whenever
+     * its table is there, which is the table every site of the network writes.
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    public function login_counter_is_shared() {
+        if ( ! is_multisite() ) {
+            return false;
+        }
+
+        $main = $this->wpdb->get_blog_prefix( (int) get_main_site_id( (int) get_main_network_id() ) ) . $this->login_attempts_table;
+
+        return $this->get_login_counter_table() === $main;
+    }
+
+    /**
+     * Forget which tables this request found (for code that creates or drops them in the same process)
+     *
+     * @since 3.1.0
+     */
+    public static function forget_counter_tables() {
+        self::$counter_tables = array();
+    }
+
+    /**
+     * Copy this site's live lockouts to the network table, once
+     *
+     * A lockout lives in the row of its address, with lockout_until in UTC.
+     * Copying the rows still locked is enough: the attempts that had not
+     * reached a lockout yet start again from zero, which is what each subsite
+     * did anyway in 3.0.x (PLAN 4.4, condition 2: what matters is not losing a
+     * lockout in progress). The marker is per site and autoloaded, so after
+     * the first time it costs no query.
+     *
+     * @since 3.1.0
+     *
+     * @param string $own     This site's table.
+     * @param string $counter The network table.
+     * @return int Rows copied.
+     */
+    private function move_lockouts_to_counter( $own, $counter ) {
+        if ( get_option( self::LOCKOUTS_MOVED_OPTION ) ) {
+            return 0;
+        }
+
+        $copied = 0;
+
+        if ( $this->table_present( $own ) ) {
+            /*
+             * Row by row, not with INSERT ... SELECT ... ON DUPLICATE KEY UPDATE:
+             * both tables have the same columns, and MySQL reads an unqualified
+             * column of the UPDATE part as ambiguous, so that statement copied
+             * nothing (cell L8 of poc/red-310-estado.sh, 19 Nov 2026). A site
+             * has few live lockouts, and this runs once.
+             */
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- plugin table named with %i (WordPress 6.2+, the plugin's minimum), read once per site; no cache to invalidate.
+            $rows = $this->wpdb->get_results( $this->wpdb->prepare( "SELECT ip_address, username, attempt_type, user_agent, lockout_until, attempt_count, last_attempt, created_at FROM %i WHERE status = 'lockout' AND lockout_until > %s", $own, current_time( 'mysql', true ) ), ARRAY_A );
+
+            foreach ( (array) $rows as $row ) {
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- same table, the row of this address and user name.
+                $existing = $this->wpdb->get_row( $this->wpdb->prepare( 'SELECT id, lockout_until, attempt_count FROM %i WHERE ip_address = %s AND username = %s', $counter, $row['ip_address'], $row['username'] ), ARRAY_A );
+
+                if ( $existing ) {
+                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- plugin table; the longer lockout and the higher count win.
+                    $this->wpdb->update(
+                        $counter,
+                        array(
+                            'status'        => 'lockout',
+                            'lockout_until' => max( (string) $existing['lockout_until'], (string) $row['lockout_until'] ),
+                            'attempt_count' => max( (int) $existing['attempt_count'], (int) $row['attempt_count'] ),
+                        ),
+                        array( 'id' => (int) $existing['id'] ),
+                        array( '%s', '%s', '%d' ),
+                        array( '%d' )
+                    );
+                } else {
+                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, PluginCheck.Security.DirectDB.UnescapedDBParameter -- plugin table; the live lockout as it was on this site.
+                    $this->wpdb->insert(
+                        $counter,
+                        array(
+                            'ip_address'    => $row['ip_address'],
+                            'username'      => $row['username'],
+                            'attempt_type'  => (string) $row['attempt_type'],
+                            'status'        => 'lockout',
+                            'user_agent'    => (string) $row['user_agent'],
+                            'lockout_until' => $row['lockout_until'],
+                            'attempt_count' => (int) $row['attempt_count'],
+                            'last_attempt'  => $row['last_attempt'],
+                            'created_at'    => $row['created_at'],
+                        ),
+                        array( '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s' )
+                    );
+                }
+                ++$copied;
+            }
+        }
+
+        add_option( self::LOCKOUTS_MOVED_OPTION, time(), '', true );
+
+        return $copied;
+    }
+
+    /**
+     * Whether the table the attempts are counted in exists
      *
      * @return bool
      */
     private function login_attempts_table_exists() {
-        return $this->table_present( $this->get_login_attempts_table() );
+        $table = $this->get_login_counter_table();
+
+        // Already looked up in this request by get_login_counter_table().
+        if ( isset( self::$counter_tables[ $table ] ) ) {
+            return self::$counter_tables[ $table ];
+        }
+
+        return $this->table_present( $table );
     }
 
     /**
@@ -872,9 +1069,9 @@ class Vigilante_Database {
             return false;
         }
 
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
         $ip_address = sanitize_text_field( $ip_address );
-        $username = sanitize_user( $username );
+        $username = self::login_attempt_name( $username );
         $status = sanitize_key( $status );
         $user_agent = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
 
@@ -951,7 +1148,7 @@ class Vigilante_Database {
      * @return array
      */
     public function get_login_attempts( $ip_address, $minutes = 30 ) {
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
         $since = gmdate( 'Y-m-d H:i:s', strtotime( "-{$minutes} minutes" ) );
 
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
@@ -968,7 +1165,7 @@ class Vigilante_Database {
      * @return int
      */
     public function get_failed_attempt_count( $ip_address, $minutes = 30 ) {
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
         $since = gmdate( 'Y-m-d H:i:s', strtotime( "-{$minutes} minutes" ) );
 
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
@@ -985,7 +1182,7 @@ class Vigilante_Database {
      * @return bool
      */
     public function set_lockout( $ip_address, $seconds ) {
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
         $lockout_until = gmdate( 'Y-m-d H:i:s', time() + $seconds );
 
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
@@ -999,7 +1196,7 @@ class Vigilante_Database {
      * @return array|false Lockout data or false if not locked.
      */
     public function is_locked_out( $ip_address ) {
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
         // UTC: lockout_until is written with gmdate(). See record_login_attempt() (S18).
         $now = current_time( 'mysql', true );
 
@@ -1016,7 +1213,7 @@ class Vigilante_Database {
      * @return bool
      */
     public function clear_lockout( $ip_address ) {
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
 
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
         return false !== $this->wpdb->query( $this->wpdb->prepare( "UPDATE %i SET lockout_until = NULL, status = 'cleared', attempt_count = 0 WHERE ip_address = %s", $table, $ip_address ) );
@@ -1028,7 +1225,7 @@ class Vigilante_Database {
      * @return array List of locked IPs with their data.
      */
     public function get_active_lockouts() {
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
         // UTC: lockout_until is written with gmdate(). See record_login_attempt() (S18).
         $now = current_time( 'mysql', true );
 
@@ -1044,20 +1241,79 @@ class Vigilante_Database {
      * @return bool
      */
     public function clear_all_lockouts() {
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
 
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
         return false !== $this->wpdb->query( $this->wpdb->prepare( "UPDATE %i SET lockout_until = NULL, status = 'cleared', attempt_count = 0 WHERE status = 'lockout'", $table ) );
     }
 
     /**
+     * A typed login name as the attempts table stores it
+     *
+     * As wp_login_failed hands it over, which wp_authenticate() has already
+     * passed through sanitize_user() (wp-includes/pluggable.php:689 in 7.1.5),
+     * cut to the 60 characters of the column: a longer one, such as a long
+     * email address, failed to insert without a word, so failures typed with
+     * it were never counted and never locked anything out (fifth blind round
+     * of 3.1.0; so since the table existed). Not through sanitize_user() a
+     * second time: it is not idempotent with %XX octets (it removes one level
+     * of them each time), so a name typed with them was stored as another
+     * account's email address, and that account cleared those failures with
+     * its own good login (eighth blind round). Tags are still stripped, for
+     * anything else that fires wp_login_failed with what it was sent.
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $name Name as WordPress compared it.
+     * @return string
+     */
+    public static function login_attempt_name( $name ) {
+        $name = wp_strip_all_tags( is_scalar( $name ) ? (string) $name : '' );
+
+        return function_exists( 'mb_substr' ) ? mb_substr( $name, 0, self::LOGIN_NAME_LENGTH ) : substr( $name, 0, self::LOGIN_NAME_LENGTH );
+    }
+
+    /**
      * Reset login attempts for an IP
      *
-     * @param string $ip_address IP address.
+     * @param string          $ip_address    IP address.
+     * @param bool            $keep_lockouts Leave a lockout that is still running (3.1.0).
+     * @param string|string[] $usernames     With $keep_lockouts, only the rows of these user names, as typed (the user
+     *                                       name and the email address of one account, at most two), plus the rows of
+     *                                       lockouts that ended; an empty list clears only those (3.1.0).
      * @return bool
      */
-    public function reset_login_attempts( $ip_address ) {
-        $table = $this->get_login_attempts_table();
+    public function reset_login_attempts( $ip_address, $keep_lockouts = false, $usernames = array() ) {
+        $table = $this->get_login_counter_table();
+
+        if ( $keep_lockouts ) {
+            // Named $wpdb so the prepared query reads as one.
+            $wpdb = $this->wpdb;
+
+            // As record_login_attempt() stores them.
+            $names = array_values( array_unique( array_filter( array_map( array( __CLASS__, 'login_attempt_name' ), (array) $usernames ), 'strlen' ) ) );
+
+            if ( ! $names ) {
+                // No name of the account can be trusted (both are somebody
+                // else's, or fill the column): none of its failures is
+                // cleared, only the rows of lockouts that ended. Until the
+                // seventh blind round of 3.1.0 this fell through to clearing
+                // every failure of the address, against any account, which an
+                // account registered for it could reach on purpose.
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- the rows of lockouts of one address that have already ended; UTC like the rest of this table.
+                return false !== $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE ip_address = %s AND lockout_until IS NOT NULL AND lockout_until < %s', $table, $ip_address, current_time( 'mysql', true ) ) );
+            }
+
+            // Also the rows of a lockout that has already ended, whoever's:
+            // their count would lock the address again at the first failure
+            // of anyone behind it (an office behind one address), and until
+            // 3.1.0 any good login cleared them (fourth blind round). The
+            // address gets a full set of attempts after each lockout, never
+            // a way around the first one.
+            $now = current_time( 'mysql', true );
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- the failed attempts of one address against one account, by its user name or its email address, leaving a lockout that is still running, and the rows of lockouts that ended; UTC like the rest of this table.
+            return false !== $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE ip_address = %s AND ( ( ( username = %s OR username = %s ) AND ( lockout_until IS NULL OR lockout_until < %s ) ) OR ( lockout_until IS NOT NULL AND lockout_until < %s ) )', $table, $ip_address, $names[0], $names[1] ?? $names[0], $now, $now ) );
+        }
 
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
         return false !== $this->wpdb->delete(
@@ -1074,7 +1330,7 @@ class Vigilante_Database {
      * @return int Number of deleted rows.
      */
     public function cleanup_old_login_attempts( $hours = 24 ) {
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
         $date = gmdate( 'Y-m-d H:i:s', strtotime( "-{$hours} hours" ) );
 
         // UTC on both sides, like the rest of this table since 2.11.0 (S18).
@@ -1090,7 +1346,7 @@ class Vigilante_Database {
      * @return array
      */
     public function get_locked_out_ips() {
-        $table = $this->get_login_attempts_table();
+        $table = $this->get_login_counter_table();
         // UTC: lockout_until is written with gmdate(). See record_login_attempt() (S18).
         $now = current_time( 'mysql', true );
 

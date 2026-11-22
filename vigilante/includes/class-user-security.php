@@ -232,8 +232,12 @@ class Vigilante_User_Security {
             add_action( 'user_register', array( $this, 'set_initial_password_date' ) );
             add_action( 'user_profile_update_errors', array( $this, 'check_password_history' ), 10, 3 );
 
-            // Email reminder cron
-            if ( ! empty( $password_expiration['send_reminder'] ) ) {
+            // Email reminder cron. On a network that works as one, only the main
+            // site schedules it, for every account (3.1.0, PLAN 4.3); a subsite
+            // scheduling it here would undo, on every request, what
+            // Vigilante_Network_Tasks::drop_subsite_tasks() removes.
+            $vg_sends_reminders = ! Vigilante_Settings::network_tasks() || Vigilante_Settings::owns_shared_files();
+            if ( ! empty( $password_expiration['send_reminder'] ) && $vg_sends_reminders ) {
                 add_action( 'vigilante_password_expiry_reminder', array( $this, 'send_password_expiry_reminders' ) );
                 if ( ! wp_next_scheduled( 'vigilante_password_expiry_reminder' ) ) {
                     wp_schedule_event( time(), 'daily', 'vigilante_password_expiry_reminder' );
@@ -349,8 +353,8 @@ class Vigilante_User_Security {
      * Show warning if insecure admin users exist
      */
     public function show_insecure_user_warning() {
-        // Only show to administrators
-        if ( ! current_user_can( 'manage_options' ) ) {
+        // Only show to administrators, and not where Vigilant is hidden from them (#11).
+        if ( ! current_user_can( 'manage_options' ) || Vigilante_Settings::hidden_from_current_user() ) {
             return;
         }
 
@@ -689,7 +693,8 @@ class Vigilante_User_Security {
                     return;
                 }
                 $username = $user_data->user_login;
-                $roles    = $user_data->roles;
+                // On a migrated network, the roles of every site (PLAN 3.5).
+                $roles    = Vigilante_Settings::policy_roles_of( $user_data );
             }
         } elseif ( ! empty( $user->role ) ) {
             // New account created from wp-admin: the chosen role is on the object.
@@ -857,7 +862,8 @@ class Vigilante_User_Security {
     public function log_profile_update( $user_id, $old_user_data ) {
         $user = get_userdata( $user_id );
         $changes = array();
-        $is_admin = user_can( $user, 'administrator' );
+        // An administrator of any site of a migrated network (PLAN 3.5).
+        $is_admin = Vigilante_Settings::is_policy_admin( $user );
         $email_changed = $user->user_email !== $old_user_data->user_email;
 
         if ( $email_changed ) {
@@ -929,7 +935,8 @@ class Vigilante_User_Security {
      */
     public function log_user_register( $user_id ) {
         $user = get_userdata( $user_id );
-        $is_admin = user_can( $user, 'administrator' );
+        // An administrator of any site of a migrated network (PLAN 3.5).
+        $is_admin = Vigilante_Settings::is_policy_admin( $user );
         $severity = $is_admin ? 'warning' : 'info';
 
         // Log the registration
@@ -1551,7 +1558,7 @@ class Vigilante_User_Security {
      * Show admin notice about pending users
      */
     public function show_pending_users_notice() {
-        if ( ! current_user_can( 'manage_options' ) ) {
+        if ( ! current_user_can( 'manage_options' ) || Vigilante_Settings::hidden_from_current_user() ) {
             return;
         }
 
@@ -2289,7 +2296,7 @@ class Vigilante_User_Security {
         $exclude_admins = ! empty( $settings['exclude_admins'] );
 
         // Skip admins if excluded
-        if ( $exclude_admins && user_can( $user, 'administrator' ) ) {
+        if ( $exclude_admins && Vigilante_Settings::is_policy_admin( $user ) ) {
             return $user;
         }
 
@@ -2345,7 +2352,7 @@ class Vigilante_User_Security {
         $exclude_admins = ! empty( $settings['exclude_admins'] );
 
         // Skip admins if excluded
-        if ( $exclude_admins && user_can( $user, 'administrator' ) ) {
+        if ( $exclude_admins && Vigilante_Settings::is_policy_admin( $user ) ) {
             return;
         }
 
@@ -2850,7 +2857,7 @@ class Vigilante_User_Security {
         $excluded_users = array_map( 'absint', $settings['excluded_users'] ?? array() );
         $user = get_userdata( $user_id );
 
-        if ( ! $user || ! array_intersect( $user->roles, $affected_roles ) ) {
+        if ( ! $user || ! array_intersect( Vigilante_Settings::policy_roles_of( $user ), $affected_roles ) ) {
             return false;
         }
 
@@ -2881,6 +2888,47 @@ class Vigilante_User_Security {
     }
 
     /**
+     * The accounts that hold one of these roles on any site of the network (PLAN 3.5)
+     *
+     * By the capabilities meta of every site, the way WP_User_Query matches a
+     * role, one query per role, plus the super administrators when the list
+     * has administrator. A meta key of another plugin that also ends in
+     * capabilities could add an account here; whoever uses the list asks each
+     * account again.
+     *
+     * @since 3.1.0
+     *
+     * @param string[] $roles Roles.
+     * @return int[]
+     */
+    private static function network_accounts_with_roles( $roles ) {
+        global $wpdb;
+
+        $ids = array();
+        $key = $wpdb->esc_like( $wpdb->base_prefix ) . '%capabilities';
+
+        foreach ( (array) $roles as $role ) {
+            if ( ! is_string( $role ) || '' === $role ) {
+                continue;
+            }
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.SlowDBQuery.slow_db_query_meta_key,WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- the accounts with a role on any site of the network, which WP_User_Query cannot ask for; once a day, from the main site.
+            $found = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT user_id FROM {$wpdb->usermeta} WHERE meta_key LIKE %s AND meta_value LIKE %s", $key, '%' . $wpdb->esc_like( '"' . $role . '"' ) . '%' ) );
+            $ids   = array_merge( $ids, (array) $found );
+        }
+
+        if ( in_array( 'administrator', (array) $roles, true ) ) {
+            foreach ( (array) get_super_admins() as $login ) {
+                $super = get_user_by( 'login', $login );
+                if ( $super ) {
+                    $ids[] = $super->ID;
+                }
+            }
+        }
+
+        return array_values( array_unique( array_map( 'intval', $ids ) ) );
+    }
+
+    /**
      * Send password expiry reminder emails (daily cron)
      *
      * Sends a single reminder per user when they enter the warning period.
@@ -2906,7 +2954,13 @@ class Vigilante_User_Security {
             $args['exclude'] = $excluded_users;
         }
 
-        $users = get_users( $args );
+        // On a network that works as one, only the main site sends these, for
+        // every account with an affected role on any site (PLAN 3.5 and 4.3):
+        // its own members are not all of them. Each account is asked again
+        // below, the way the login asks (get_days_until_expiration()).
+        $users = Vigilante_Settings::network_tasks()
+            ? array_values( array_diff( self::network_accounts_with_roles( $affected_roles ), $excluded_users ) )
+            : get_users( $args );
 
         // Asking for IDs only means WordPress never primes the usermeta cache, so
         // every get_user_meta() below would hit the database once per user. On a
@@ -2986,7 +3040,9 @@ class Vigilante_User_Security {
             return;
         }
 
-        if ( ! user_can( $user, 'administrator' ) ) {
+        // An administrator of any site, on a migrated network, as the login
+        // notice (Vigilante_Settings::is_policy_admin()).
+        if ( ! Vigilante_Settings::is_policy_admin( $user ) ) {
             return;
         }
 
@@ -3126,7 +3182,7 @@ class Vigilante_User_Security {
         $excluded_users = array_map( 'absint', $settings['excluded_users'] ?? array() );
         $user = get_userdata( $user_id );
 
-        if ( ! $user || ! array_intersect( $user->roles, $affected_roles ) ) {
+        if ( ! $user || ! array_intersect( Vigilante_Settings::policy_roles_of( $user ), $affected_roles ) ) {
             return false;
         }
 
@@ -3167,7 +3223,7 @@ class Vigilante_User_Security {
         $excluded_users = array_map( 'absint', $settings['excluded_users'] ?? array() );
         $user = get_userdata( $user_id );
 
-        if ( ! $user || ! array_intersect( $user->roles, $affected_roles ) ) {
+        if ( ! $user || ! array_intersect( Vigilante_Settings::policy_roles_of( $user ), $affected_roles ) ) {
             return -1;
         }
 

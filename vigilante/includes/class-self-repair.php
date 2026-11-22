@@ -137,7 +137,9 @@ class Vigilante_Self_Repair {
      * @return string
      */
     private static function floor_version() {
-        $state   = get_option( Vigilante_Self_Integrity::STATE_OPTION, array() );
+        // The network's state on a network that works as one (3.1.0, PLAN 4.1),
+        // so the floor does not depend on the site the button is pressed from.
+        $state   = Vigilante_Settings::task_option_get( Vigilante_Self_Integrity::STATE_OPTION, array() );
         $anchored = ( is_array( $state ) && ! empty( $state['version'] ) ) ? (string) $state['version'] : '';
         if ( self::is_version( $anchored ) ) {
             return $anchored;

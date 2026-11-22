@@ -1226,7 +1226,11 @@ class Vigilante_SA_Category_Internal {
             return Vigilante_SA_Check_Result::fail( $args );
         }
 
-        $last = get_option( 'vigilante_last_integrity_results' );
+        // stored_get() is 3.1.0, and this file loads late (see below): the old
+        // class in memory read the site's own option.
+        $last = method_exists( 'Vigilante_File_Integrity', 'stored_get' )
+            ? Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_results' )
+            : get_option( 'vigilante_last_integrity_results' );
 
         // A scan that started and was stopped before saving (since 3.0.8). This
         // file loads late, from disk: in the cron run in which WordPress updates
@@ -1287,7 +1291,9 @@ class Vigilante_SA_Category_Internal {
             // the server stops halfway stores nothing, one that WordPress
             // never starts does not either, and the last one that did finish
             // stays as "the last scan" for as long as that goes on.
-            $last_scan = (int) get_option( 'vigilante_last_integrity_scan', 0 );
+            $last_scan = (int) ( method_exists( 'Vigilante_File_Integrity', 'stored_get' )
+                ? Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_scan', 0 )
+                : get_option( 'vigilante_last_integrity_scan', 0 ) );
             $frequency = (string) $this->settings->get_option( 'file_integrity', 'scan_frequency', 'daily' );
 
             if ( $this->settings->is_module_enabled( 'file_integrity' ) && Vigilante_File_Integrity::is_scan_overdue( $last_scan, $frequency ) ) {

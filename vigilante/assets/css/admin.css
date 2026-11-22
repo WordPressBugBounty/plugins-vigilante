@@ -1830,6 +1830,19 @@
     margin: 0 !important;
 }
 
+/* A form inside its own section (Site administrators, in Settings & Tools of
+   the network admin) ends in plain buttons, like the notification settings
+   above it. The grey bar belongs at the foot of a tab, edge to edge: inside
+   the 20px of a section it did not reach the edges, and WordPress took away
+   its top padding (table.form-table + p.submit is more specific than the
+   rule of the bar), so the buttons touched its top (3.1.0). */
+.vigilante-settings-section .vigilante-settings-form p.submit.vigilante-submit-buttons {
+    margin: 8px 0 0;
+    padding: 0;
+    background: none;
+    border: none;
+}
+
 .vigilante-buttons-separator {
     display: inline-block;
     width: 1px;
@@ -2720,6 +2733,38 @@
     width: 14px;
     height: 14px;
     color: #8c8f94;
+}
+
+/* 3.1.0: the weekly check of a site of a network that has not run. */
+.vigilante-analyzer-overdue {
+    margin: 6px 0 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: #8a6d00;
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+    max-width: 640px;
+}
+
+.vigilante-analyzer-overdue .dashicons {
+    font-size: 16px;
+    width: 16px;
+    height: 16px;
+    flex: none;
+}
+
+/* 3.1.0: blocks of a network, seen from a site that cannot lift them. */
+.vigilante-network-blocks-note {
+    margin: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+}
+
+.vigilante-network-blocks-note .dashicons {
+    color: #2271b1;
+    flex: none;
 }
 
 .vigilante-analyzer-actions {
@@ -4516,4 +4561,272 @@
 
 .vigilante-own-ip-pending {
     margin: 8px 0 0;
+}
+
+/* ==========================================================================
+   3.1.0: one configuration for the network
+   ========================================================================== */
+
+/* Whose a setting is: Network, This site, Each site (S1 and R3 of the sketches). */
+.vigilante-scope-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.6;
+    padding: 0 8px 0 5px;
+    border-radius: 10px;
+    border: 1px solid;
+    margin-left: 8px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+
+.vigilante-scope-badge .dashicons {
+    font-size: 14px;
+    width: 14px;
+    height: 14px;
+}
+
+.vigilante-scope-badge--network {
+    color: #3858e9;
+    border-color: #a7b6f5;
+    background: #f0f3ff;
+}
+
+.vigilante-scope-badge--site,
+.vigilante-scope-badge--each {
+    color: #007017;
+    border-color: #8fc79a;
+    background: #edfaef;
+}
+
+.vigilante-scope-notice p {
+    margin: 0.5em 0;
+}
+
+/* Network settings seen from a site: read-only and legible, not dimmed. */
+.vigilante-context-site .vigilante-settings-section:has(h2 .vigilante-scope-badge--network):not(:has(.vigilante-scope-badge--site)) {
+    background: #f6f7f7;
+}
+
+.vigilante-context-site .vigilante-settings-form input:disabled,
+.vigilante-context-site .vigilante-settings-form select:disabled,
+.vigilante-context-site .vigilante-settings-form textarea:disabled {
+    opacity: 1;
+    color: #50575e;
+    cursor: not-allowed;
+}
+
+/* Tables of sites of the network admin (R1 and R3). */
+.vigilante-sites-tablenav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    align-items: center;
+    margin: 10px 0 6px;
+}
+
+.vigilante-sites-search {
+    display: inline-flex;
+    gap: 6px;
+}
+
+.vigilante-sites-pager {
+    margin-left: auto;
+    display: inline-flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.vigilante-pill {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.vigilante-pill--ok {
+    background: #edfaef;
+    color: #007017;
+}
+
+.vigilante-pill--off {
+    background: #f0f0f1;
+    color: #50575e;
+}
+
+.vigilante-site-grade {
+    display: inline-block;
+    min-width: 22px;
+    text-align: center;
+    font-weight: 700;
+    border-radius: 3px;
+    padding: 0 6px;
+    color: #1d2327;
+    background: #dcdcde;
+}
+
+.vigilante-site-grade--a,
+.vigilante-site-grade--b {
+    background: #68de7c;
+}
+
+.vigilante-site-grade--c {
+    background: #f2d675;
+}
+
+.vigilante-site-grade--d,
+.vigilante-site-grade--e {
+    background: #f86368;
+    color: #fff;
+}
+
+/* Report of the migration (R2), after the first review in a browser
+   (19 Nov 2026): the lists of sites fold, with their count as the summary,
+   and keep their bullets, which the wp-admin reset of ul takes away. */
+.vigilante-migration-report-fold {
+    margin: 0.5em 0;
+}
+
+.vigilante-migration-report-fold > summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.vigilante-migration-report-list {
+    list-style: disc;
+    margin: 6px 0 6px 20px;
+}
+
+.vigilante-migration-report-list li {
+    margin: 0 0 4px;
+}
+
+/* Tables of sites (R1 and R3): the whole width of their section, and a quiet
+   state while the search as you type is answering. */
+.vigilante-sites-table {
+    width: 100%;
+    max-width: none;
+}
+
+.vigilante-sites-search input[type="search"] {
+    min-width: 240px;
+}
+
+.vigilante-sites-block.is-loading .vigilante-sites-results {
+    opacity: 0.55;
+    transition: opacity 0.15s ease;
+}
+
+/* The top of Network sites (R1): the report of the migration and the
+   self-protection strip, inside the white box of the tab with the padding and
+   the rule of a section, so neither touches its sides. */
+.vigilante-network-sites-head {
+    padding: 20px 20px 0;
+    border-bottom: 1px solid #e5e5e5;
+}
+
+.vigilante-network-sites-head > .notice {
+    margin: 0 0 16px;
+}
+
+.vigilante-network-sites-head > .vigilante-self-strip {
+    margin-bottom: 20px;
+}
+
+/* A scope label in the name column of a field (Visitor IP detection, Trusted
+   proxy IPs, Additional Recipients): on a line of its own under the name, with
+   room above it, not wrapped against the text with the indent it has beside a
+   heading (Fernando, 19 Nov 2026). */
+.form-table th .vigilante-scope-badge {
+    display: flex;
+    width: fit-content;
+    margin: 8px 0 0;
+}
+
+/* Tool cards: the button of every card at the bottom, so the buttons of a row
+   line up whatever the length of the text above them, as the preset cards
+   already do (Fernando, 19 Nov 2026). Notes go above the button. */
+.vigilante-tool-card {
+    display: flex;
+    flex-direction: column;
+}
+
+.vigilante-tool-card > .button {
+    margin-top: auto;
+    align-self: flex-start;
+}
+
+/* Tools: the three small cards in the top row and the two backups in the
+   bottom one, everywhere (the migration report of the network admin is a
+   line under them, not a card); all in one column when the box is narrow, so no width leaves a card alone in a
+   row (Fernando, 19 Nov 2026). Measured on the box of the tools, not on the
+   window, because the section index and the sidebar take part of the width. */
+.vigilante-tools-block {
+    container-type: inline-size;
+}
+
+.vigilante-tools-block .vigilante-tools-grid {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.vigilante-tools-block .vigilante-tool-card,
+.vigilante-tools-block .vigilante-tool-card-wide {
+    grid-column: auto;
+}
+
+@container (min-width: 760px) {
+    .vigilante-tools-block .vigilante-tools-grid {
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+
+    .vigilante-tools-block .vigilante-tool-card {
+        grid-column: span 2;
+    }
+
+    .vigilante-tools-block .vigilante-tool-card-lower {
+        grid-column: span 3;
+    }
+
+}
+
+/* The table picker of the database backup opens below the cards, the whole
+   width of the box, instead of stretching its card and its neighbour. */
+.vigilante-tools-block > .vigilante-db-backup-panel {
+    margin-top: 20px;
+}
+
+/* The migration report of the network admin, a line under the tool cards. */
+.vigilante-tools-migration-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin: 20px 0 0;
+}
+
+/* Below three in a row, each tool is a row of a list: the text on the left and
+   its button on the right, all the same width, so no card is ever left alone
+   in a row (Fernando, 19 Nov 2026). On a phone the button goes under the text. */
+@container (min-width: 480px) and (max-width: 759.98px) {
+    .vigilante-tools-block .vigilante-tool-card {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        column-gap: 24px;
+        align-items: center;
+    }
+
+    .vigilante-tools-block .vigilante-tool-card > * {
+        grid-column: 1;
+    }
+
+    .vigilante-tools-block .vigilante-tool-card > .button {
+        grid-column: 2;
+        grid-row: 1 / span 10;
+        margin-top: 0;
+        align-self: center;
+    }
 }

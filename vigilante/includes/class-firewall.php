@@ -1242,7 +1242,7 @@ class Vigilante_Firewall {
      * @param array  $block Block data (expires, blocked_at, duration, reason, strikes).
      */
     private static function index_block( $ip, $block ) {
-        $blocks = get_option( 'vigilante_firewall_blocks', array() );
+        $blocks = Vigilante_Settings::shared_option_get( 'vigilante_firewall_blocks', array() );
         $now    = time();
 
         if ( ! is_array( $blocks ) ) {
@@ -1267,7 +1267,7 @@ class Vigilante_Firewall {
             $blocks = array_slice( $blocks, count( $blocks ) - self::MAX_TRACKED_BLOCKS, null, true );
         }
 
-        update_option( 'vigilante_firewall_blocks', $blocks, false );
+        Vigilante_Settings::shared_option_update( 'vigilante_firewall_blocks', $blocks );
     }
 
     /**
@@ -1315,7 +1315,13 @@ class Vigilante_Firewall {
         // entire, an array with no upper bound that a distributed attack grew
         // by one entry per new address, so the firewall amplified the attack it
         // was blocking (S6). The transient expires with the block itself.
-        $block = get_transient( 'vigilante_rate_block_' . $hash );
+        //
+        // On a network the block is shared by every site since 3.1.0, and so
+        // are its strikes and the index the admin screen lists (B146): an
+        // address punished for abusing one site used to be served by all the
+        // others. The count of the window below is the network's too for a
+        // visitor with no session, and each site's own for one with a session.
+        $block = Vigilante_Settings::shared_transient_get( 'vigilante_rate_block_' . $hash );
         if ( is_array( $block ) && isset( $block['expires'] ) && time() < (int) $block['expires'] ) {
             if ( ! headers_sent() ) {
                 status_header( 429 );
@@ -1344,7 +1350,23 @@ class Vigilante_Firewall {
         // and got a 429. Storing the window start makes the reset explicit
         // instead of relying on the transient expiring.
         $transient_key = 'vigilante_rate_' . $hash;
-        $window        = get_transient( $transient_key );
+
+        /*
+         * On a network, a visitor with no session is counted once for every
+         * site, and one with a session on each site, as before (B146, third
+         * piece, decided by Fernando on 19 Nov 2026). Counted per site, an
+         * address that spread its requests over N subsites got N times the
+         * limit without ever reaching it anywhere, so the block of the whole
+         * network above never fired. Counted for the network, people with an
+         * account would add up too: an editor working on three subsites at once
+         * made up to 18 requests a minute between the three (measured on 19 Nov
+         * 2026 in a subdirectory network), so an office of editors behind one
+         * address, each on a different subsite, would reach the limit together.
+         * An attack seldom has a session; an editor always has one.
+         * Administrators are not counted at all (above).
+         */
+        $network_count = is_multisite() && ! is_user_logged_in();
+        $window        = $network_count ? Vigilante_Settings::shared_transient_get( $transient_key ) : get_transient( $transient_key );
         $now           = time();
 
         // Counts stored before 2.9.5 were a bare integer with no window start.
@@ -1380,7 +1402,7 @@ class Vigilante_Firewall {
             // Progressive blocking: double duration on each repeat offense
             if ( ! empty( $rate_limit['progressive'] ) ) {
                 $strikes_key = 'vigilante_strikes_' . $hash;
-                $strikes     = absint( get_transient( $strikes_key ) ) + 1;
+                $strikes     = absint( Vigilante_Settings::shared_transient_get( $strikes_key ) ) + 1;
 
                 $max_duration = absint( $rate_limit['max_block_duration'] ?? 86400 );
                 $duration     = min(
@@ -1389,7 +1411,7 @@ class Vigilante_Firewall {
                 );
 
                 // Persist strikes for 24h so they accumulate across blocks
-                set_transient( $strikes_key, $strikes, 86400 );
+                Vigilante_Settings::shared_transient_set( $strikes_key, $strikes, 86400 );
             }
 
             $block = array(
@@ -1402,7 +1424,7 @@ class Vigilante_Firewall {
             );
 
             // The block itself, read by the fast path above on every request.
-            set_transient( 'vigilante_rate_block_' . $hash, $block, $duration );
+            Vigilante_Settings::shared_transient_set( 'vigilante_rate_block_' . $hash, $block, $duration );
 
             // The bounded index the admin screen lists.
             self::index_block( $ip, $block );
@@ -1412,7 +1434,11 @@ class Vigilante_Firewall {
 
         // The TTL only garbage-collects the payload once the IP goes quiet; what
         // bounds the count is the window reset above, not the expiry.
-        set_transient( $transient_key, $window, self::RATE_LIMIT_WINDOW );
+        if ( $network_count ) {
+            Vigilante_Settings::shared_transient_set( $transient_key, $window, self::RATE_LIMIT_WINDOW );
+        } else {
+            set_transient( $transient_key, $window, self::RATE_LIMIT_WINDOW );
+        }
     }
 
     /**
@@ -1627,7 +1653,7 @@ class Vigilante_Firewall {
      * @return array Active blocks keyed by IP address.
      */
     public static function get_active_blocks() {
-        $blocks = get_option( 'vigilante_firewall_blocks', array() );
+        $blocks = Vigilante_Settings::shared_option_get( 'vigilante_firewall_blocks', array() );
         $now    = time();
         $dirty  = false;
 
@@ -1639,7 +1665,7 @@ class Vigilante_Firewall {
         }
 
         if ( $dirty ) {
-            update_option( 'vigilante_firewall_blocks', $blocks, false );
+            Vigilante_Settings::shared_option_update( 'vigilante_firewall_blocks', $blocks );
         }
 
         return $blocks;
@@ -1652,7 +1678,7 @@ class Vigilante_Firewall {
      * @return bool Whether the IP was found and removed.
      */
     public static function unblock_ip( $ip ) {
-        $blocks = get_option( 'vigilante_firewall_blocks', array() );
+        $blocks = Vigilante_Settings::shared_option_get( 'vigilante_firewall_blocks', array() );
 
         if ( ! isset( $blocks[ $ip ] ) ) {
             return false;
@@ -1667,14 +1693,18 @@ class Vigilante_Firewall {
         }
 
         unset( $blocks[ $ip ] );
-        update_option( 'vigilante_firewall_blocks', $blocks, false );
+        Vigilante_Settings::shared_option_update( 'vigilante_firewall_blocks', $blocks );
 
         // Clean related transients
         foreach ( array_unique( $keys ) as $key ) {
             $hash = md5( $key );
-            delete_transient( 'vigilante_rate_block_' . $hash );
+            Vigilante_Settings::shared_transient_delete( 'vigilante_rate_block_' . $hash );
             delete_transient( 'vigilante_rate_' . $hash );
-            delete_transient( 'vigilante_strikes_' . $hash );
+            if ( is_multisite() ) {
+                // The count of visitors with no session is the network's (B146).
+                Vigilante_Settings::shared_transient_delete( 'vigilante_rate_' . $hash );
+            }
+            Vigilante_Settings::shared_transient_delete( 'vigilante_strikes_' . $hash );
         }
 
         return true;

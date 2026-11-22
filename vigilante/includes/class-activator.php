@@ -38,7 +38,9 @@ class Vigilante_Activator {
 
         // Initialize default settings
         $settings = new Vigilante_Settings();
-        $current_options = get_option( Vigilante_Settings::OPTION_NAME );
+        // This site's own copy: on a subsite of a migrated network it is what
+        // going back to 3.0.x reads, and a first activation seeds it as 3.0.x did.
+        $current_options = Vigilante_Settings::get_site_raw( false );
         
         if ( false === $current_options ) {
             // First installation - set defaults
@@ -61,7 +63,7 @@ class Vigilante_Activator {
              */
             $first_run = Vigilante_Settings::apply_install_tweaks( $first_run );
 
-            update_option( Vigilante_Settings::OPTION_NAME, $first_run );
+            Vigilante_Settings::put_site_raw( $first_run );
             // Refresh settings instance to get new values
             $settings->clear_cache();
             $settings = new Vigilante_Settings();
@@ -218,7 +220,7 @@ class Vigilante_Activator {
         }
 
         if ( $changed ) {
-            update_option( Vigilante_Settings::OPTION_NAME, $current_options );
+            Vigilante_Settings::put_site_raw( $current_options );
         }
 
         return $changed;

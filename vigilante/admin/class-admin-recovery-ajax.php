@@ -36,6 +36,13 @@ trait Vigilante_Admin_Recovery_Ajax {
         if ( ! Vigilante_Settings::can_write_shared_files() ) {
             wp_send_json_error( Vigilante_Settings::get_shared_files_notice() );
         }
+
+        // Restoring writes network settings, which a screen of a site of a
+        // migrated network does not change, not even for a network
+        // administrator on the main site (decision 4 of the 3.1.0 plan).
+        if ( 'site' === $this->screen_context() ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ), 403 );
+        }
     }
 
     /**

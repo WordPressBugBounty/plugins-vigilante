@@ -3,7 +3,7 @@
  * Plugin Name: Vigilant - 100% Free Security Suite: Firewall, 2FA, Login, Headers, Scanner…
  * Plugin URI: https://servicios.ayudawp.com
  * Description: Complete security solution for WordPress. Firewall, 2FA, security headers, login protection, file integrity monitoring, activity logging and more.
- * Version: 3.0.14
+ * Version: 3.1.0
  * Author: Fernando Tellado
  * Author URI: https://ayudawp.com
  * Text Domain: vigilante
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Plugin constants
  */
-define( 'VIGILANTE_VERSION', '3.0.14' );
+define( 'VIGILANTE_VERSION', '3.1.0' );
 define( 'VIGILANTE_PLUGIN_FILE', __FILE__ );
 define( 'VIGILANTE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'VIGILANTE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -110,6 +110,8 @@ function vigilante_load_plugin() {
     // Load core classes (no translations used in these)
     require_once VIGILANTE_INCLUDES_DIR . 'class-database.php';
     require_once VIGILANTE_INCLUDES_DIR . 'class-settings.php';
+    require_once VIGILANTE_INCLUDES_DIR . 'class-network-config.php';
+    require_once VIGILANTE_INCLUDES_DIR . 'class-network-tasks.php';
     require_once VIGILANTE_INCLUDES_DIR . 'class-ip-utils.php';
     require_once VIGILANTE_INCLUDES_DIR . 'class-ua-utils.php';
     require_once VIGILANTE_INCLUDES_DIR . 'class-backup-manager.php';
@@ -170,11 +172,32 @@ function vigilante_load_plugin() {
 
     // One click repair of Vigilant's own files (admin-post action).
     Vigilante_Self_Repair::init();
+
+    // On a network, the move to one network configuration (3.1.0): on the
+    // first admin screen of a network administrator, and from WP-CLI.
+    Vigilante_Network_Config::register();
+
+    // On a network that works as one, the main site does each site's daily
+    // work in a pass over the sites (3.1.0, PLAN 4.3).
+    Vigilante_Network_Tasks::register();
+
+    // The map of the sites that ask for a second factor, read for the union of
+    // a network (3.1.0), is rebuilt when any site's settings change.
+    if ( is_multisite() ) {
+        foreach ( array( 'add_option_vigilante_options', 'update_option_vigilante_options', 'delete_option_vigilante_options', 'wp_uninitialize_site' ) as $vg_hook ) {
+            add_action( $vg_hook, array( 'Vigilante_Settings', 'forget_two_factor_sites' ) );
+        }
+    }
     add_filter( 'upgrader_post_install', 'vigilante_mark_upgrader_wrote', 10, 3 );
 
     // Deleting a site of a network drops its tables, ours included. Registered
     // outside is_admin() because a site can also be deleted from WP-CLI.
     add_filter( 'wpmu_drop_tables', 'vigilante_drop_site_tables', 10, 2 );
+
+    // A site created on a network where Vigilant is active for the whole
+    // network starts with its tables and its schema version up to date (#65).
+    // Outside is_admin() too, for WP-CLI.
+    add_action( 'wp_initialize_site', 'vigilante_initialize_site', 100 );
 
     // Deleting an account removes its two factor rows (B117). Outside is_admin()
     // too, for WP-CLI.
@@ -327,7 +350,7 @@ final class Vigilante_Main {
          * alone. Runs once per site, tracked by an option and not a transient.
          */
         if ( ! get_option( 'vigilante_blank_lists_restored' ) ) {
-            $vig_stored  = get_option( Vigilante_Settings::OPTION_NAME, array() );
+            $vig_stored  = Vigilante_Settings::get_site_raw( array() );
             $vig_changed = false;
 
             if ( is_array( $vig_stored ) ) {
@@ -352,7 +375,7 @@ final class Vigilante_Main {
             }
 
             if ( $vig_changed ) {
-                update_option( Vigilante_Settings::OPTION_NAME, $vig_stored );
+                Vigilante_Settings::put_site_raw( $vig_stored );
                 $this->settings->clear_cache();
             }
 
@@ -436,9 +459,15 @@ final class Vigilante_Main {
             }
         }
         if ( $heal_changed ) {
-            update_option( Vigilante_Settings::OPTION_NAME, $options );
+            // A repair nobody decides, so 'system'. On a migrated network only
+            // the site that owns the shared files writes it (store() refuses the
+            // others), and the other sites run with it repaired in memory.
+            Vigilante_Settings::store( $options, array( 'system' => true ) );
             $this->settings->clear_cache();
-            $options = $this->settings->get_all_options();
+
+            if ( ! Vigilante_Settings::network_config_active() ) {
+                $options = $this->settings->get_all_options();
+            }
         }
 
         // Firewall - runs early to block threats
@@ -478,6 +507,20 @@ final class Vigilante_Main {
 
         if ( ! empty( $options['modules']['login_security'] ) ) {
             $login_security = new Vigilante_Login_Security( $this->settings, $this->database, $this->activity_log );
+        }
+
+        /*
+         * The login screen of the subsites that share the main site's domain is
+         * closed for the whole network (3.1.0), so it is hooked on every site of
+         * a network whatever this site's Login Security toggle says, for the
+         * reason given below for two factor.
+         */
+        if ( is_multisite() ) {
+            Vigilante_Login_Security::init_subsite_closure(
+                ! empty( $options['modules']['login_security'] )
+                && is_string( $options['login_security']['custom_login_url'] ?? null )
+                && '' !== sanitize_title( $options['login_security']['custom_login_url'] )
+            );
         }
 
         /*
@@ -584,6 +627,24 @@ final class Vigilante_Main {
         add_action( 'vigilante_daily_maintenance', array( $this, 'daily_maintenance' ) );
         add_action( 'vigilante_hourly_checks', array( $this, 'hourly_checks' ) );
 
+        // On a network that works as one, the main site runs the tasks for
+        // every site (3.1.0, PLAN 4.3): a subsite drops what it scheduled in
+        // 3.0.x the first time it loads.
+        if ( Vigilante_Settings::network_tasks() && ! Vigilante_Settings::owns_shared_files() ) {
+            Vigilante_Network_Tasks::drop_subsite_tasks();
+        } elseif ( is_multisite() && ! Vigilante_Settings::owns_shared_files() && ! Vigilante_Settings::network_tasks() && ! wp_next_scheduled( 'vigilante_daily_maintenance' ) ) {
+            // And the other way round: a subsite where Vigilant runs while the
+            // main site does not run the tasks for the network gets back the
+            // daily maintenance the network had taken. Vigilant deactivated on
+            // the main site (K5 of the subsite deactivation matrix, 3.1.0,
+            // phase 5) and a network that is no longer migrated, as when the
+            // copy of the main site goes back to 3.0.x (sixth blind round):
+            // nothing else scheduled it again. Asked as the branch above asks,
+            // so the main site of a secondary network, which drops its tasks
+            // there, gets them back here too (seventh blind round).
+            wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', 'vigilante_daily_maintenance' );
+        }
+
         // AJAX handlers
         add_action( 'wp_ajax_vigilante_dismiss_notice', array( $this, 'ajax_dismiss_notice' ) );
 
@@ -640,6 +701,21 @@ final class Vigilante_Main {
         if ( ! Vigilante_Settings::owns_shared_files() ) {
             $this->mark_server_files_synced();
             return;
+        }
+
+        /*
+         * On a migrated network the rules are built from the network
+         * configuration, and the copy of the main site may have been changed by
+         * 3.0.x after going back to it. That is what check_main_copy() looks
+         * for, but it runs on the screens of a network administrator and in the
+         * daily maintenance: the first visitor after coming forward again
+         * reached this before it, wrote the network as it was before going back
+         * (an HSTS switched on meanwhile, gone from the file), and nothing wrote
+         * the file again when the network was rebuilt from the main site. Found
+         * by the first blind round of 3.1.0. Asked here first, once per version.
+         */
+        if ( class_exists( 'Vigilante_Network_Config' ) && Vigilante_Network_Config::check_main_copy() ) {
+            $this->settings->clear_cache();
         }
 
         require_once VIGILANTE_INCLUDES_DIR . 'class-htaccess-manager.php';
@@ -888,8 +964,12 @@ final class Vigilante_Main {
         // Renew the copy of the 404 page that the hidden login serves on
         // every blocked path, which changes with the theme and its updates
         // (B107, since 3.0.9).
+        // A subsite whose login screen is closed serves that copy too, with
+        // no custom login URL of its own (3.1.0).
         $vg_login = $this->settings->get_section( 'login_security' );
-        if ( $this->settings->is_module_enabled( 'login_security' ) && ! empty( $vg_login['custom_login_url'] ) && method_exists( 'Vigilante_Login_Security', 'capture_not_found_copy' ) ) {
+        if ( method_exists( 'Vigilante_Login_Security', 'capture_not_found_copy' )
+            && ( ( $this->settings->is_module_enabled( 'login_security' ) && ! empty( $vg_login['custom_login_url'] ) )
+                || ( method_exists( 'Vigilante_Login_Security', 'subsite_login_closed' ) && Vigilante_Login_Security::subsite_login_closed() ) ) ) {
             Vigilante_Login_Security::capture_not_found_copy();
         }
 
@@ -931,6 +1011,24 @@ final class Vigilante_Main {
                 // would do it in silence.
                 $this->self_integrity->audit_off_state();
             }
+        }
+
+        // On the main site of a migrated network: if its copy of the settings
+        // changed outside the network configuration (3.0.x, after going back
+        // to it and forward again, deployed by FTP), take it as the source
+        // again. The administrator's screens and WP-CLI already asked; with
+        // this, a network nobody opens catches it within a day too (decision
+        // 24 of the 3.1.0 plan, Fernando, 19 Nov 2026). The migration itself
+        // still waits for a network administrator or WP-CLI.
+        if ( Vigilante_Network_Config::can_run_here() ) {
+            Vigilante_Network_Config::check_main_copy();
+        }
+
+        // On a network that works as one, what each other site needs from its
+        // daily maintenance, in a pass that carries on in the background when
+        // the network is too large for one run (3.1.0, PLAN 4.3).
+        if ( Vigilante_Network_Tasks::runs_here() ) {
+            Vigilante_Network_Tasks::start_pass();
         }
 
         // Log maintenance
@@ -1212,6 +1310,44 @@ function vigilante_drop_site_tables( $tables, $site_id = 0 ) {
 }
 
 /**
+ * Create Vigilant's tables in a site just created, and mark its schema as current (#65)
+ *
+ * Until 3.0.x a site created after a network wide activation got its tables on
+ * the first request that loaded the plugin there, and its schema version was
+ * the table schema's (1.4.0), which the migration chain of
+ * Vigilante_Admin::run_migrations() reads as older than every plugin version:
+ * the first screen of an administrator of the new site ran every migration
+ * since 2.9, for a site that had nothing to migrate. Now the tables are made
+ * when WordPress initializes the site, after its own tables (priority 100 on
+ * wp_initialize_site, core's own work runs at 10), and the version is the
+ * plugin's. Nothing is written to the shared files: that belongs to the main
+ * site.
+ *
+ * Only where Vigilant is active for the whole network. A plugin active only on
+ * some sites is not active on a site that has just been created.
+ *
+ * @since 3.1.0
+ *
+ * @param WP_Site $site The site just created.
+ */
+function vigilante_initialize_site( $site ) {
+    if ( ! is_multisite() || ! ( $site instanceof WP_Site ) ) {
+        return;
+    }
+
+    $sitewide = get_site_option( 'active_sitewide_plugins', array() );
+    if ( ! is_array( $sitewide ) || ! isset( $sitewide[ VIGILANTE_PLUGIN_BASENAME ] ) ) {
+        return;
+    }
+
+    switch_to_blog( (int) $site->blog_id );
+    $database = new Vigilante_Database();
+    $database->create_tables();
+    update_option( Vigilante_Database::DB_VERSION_OPTION, VIGILANTE_VERSION );
+    restore_current_blog();
+}
+
+/**
  * Start the daily count of wrong two factor codes again after a new password (B127)
  *
  * An account may send 10 wrong codes in 15 minutes and 20 in a day. Once the
@@ -1291,14 +1427,38 @@ function vigilante_two_factor_restart_day( $user_id ) {
     }
 
     // The holder is told again of a stop after this, even within the day.
+    // With the digest of the new password, so the count does not start the
+    // day once more on its own (B132, 3.1.0).
     update_user_meta(
         $user_id,
         'vigilante_2fa_lock',
         array(
             'noticed' => 0,
             'since'   => time(),
+            'pass'    => vigilante_two_factor_password_digest( $user_id ),
         )
     );
+}
+
+/**
+ * A digest of the account's stored password hash, for the mark of the daily count of wrong codes (B132)
+ *
+ * An HMAC of the hash with a key of the site, cut short: it tells whether the
+ * password changed, and it is not the hash.
+ *
+ * @since 3.1.0
+ *
+ * @param int $user_id User ID.
+ * @return string Empty when the account is not found.
+ */
+function vigilante_two_factor_password_digest( $user_id ) {
+    $user = get_userdata( absint( $user_id ) );
+
+    if ( ! $user || ! isset( $user->user_pass ) ) {
+        return '';
+    }
+
+    return substr( hash_hmac( 'sha256', (string) $user->user_pass, wp_salt( 'auth' ) ), 0, 20 );
 }
 
 /**
@@ -1436,7 +1596,9 @@ function vigilante_block_hidden_admin_early() {
         return;
     }
 
-    $options = get_option( 'vigilante_options', array() );
+    require_once VIGILANTE_INCLUDES_DIR . 'class-settings.php';
+
+    $options = Vigilante_Settings::get_stored( array() );
 
     if ( ! is_array( $options )
         || empty( $options['modules']['login_security'] )

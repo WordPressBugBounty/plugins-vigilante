@@ -314,6 +314,15 @@ class Vigilante_Self_Integrity {
             return;
         }
 
+        // The state is the network's on a network that works as one, and the
+        // hooks that matter are the main site's, where the checks run: a
+        // subsite page cleared what the main site had found, and a plugin
+        // active on one subsite would have written for the whole network
+        // (second blind round of 3.1.0, phase 5).
+        if ( ! self::checks_here() ) {
+            return;
+        }
+
         // Switched off by code: the line in the Security Audit is written from
         // here too, not only from the daily task. Waiting for cron to say that
         // the self-check is off is waiting a day to hear the alarm.
@@ -886,7 +895,7 @@ class Vigilante_Self_Integrity {
             return null;
         }
         $transient_key = self::CHECKSUMS_TRANSIENT_PREFIX . md5( $version );
-        $cached        = get_transient( $transient_key );
+        $cached        = self::cache_get( $transient_key );
         if ( 'not_found' === $cached ) {
             return 'not_found';
         }
@@ -913,7 +922,7 @@ class Vigilante_Self_Integrity {
             // and for untagged builds: cache it for an hour so admin pageloads in
             // that window do not hammer the API. Any other answer (429, 5xx) is
             // WordPress.org having a bad moment, and is asked again sooner.
-            set_transient( $transient_key, 'not_found', 404 === $code ? HOUR_IN_SECONDS : 5 * MINUTE_IN_SECONDS );
+            self::cache_set( $transient_key, 'not_found', 404 === $code ? HOUR_IN_SECONDS : 5 * MINUTE_IN_SECONDS );
             return 'not_found';
         }
 
@@ -940,7 +949,7 @@ class Vigilante_Self_Integrity {
             return null;
         }
 
-        set_transient( $transient_key, $checksums, DAY_IN_SECONDS );
+        self::cache_set( $transient_key, $checksums, DAY_IN_SECONDS );
         return $checksums;
     }
 
@@ -950,9 +959,9 @@ class Vigilante_Self_Integrity {
      */
     public function flush_self_transients() {
         $state = $this->get_state();
-        delete_transient( self::CHECKSUMS_TRANSIENT_PREFIX . md5( $this->get_disk_version() ) );
+        self::cache_delete( self::CHECKSUMS_TRANSIENT_PREFIX . md5( $this->get_disk_version() ) );
         if ( ! empty( $state['version'] ) ) {
-            delete_transient( self::CHECKSUMS_TRANSIENT_PREFIX . md5( $state['version'] ) );
+            self::cache_delete( self::CHECKSUMS_TRANSIENT_PREFIX . md5( $state['version'] ) );
         }
     }
 
@@ -961,12 +970,77 @@ class Vigilante_Self_Integrity {
     // -------------------------------------------------------------------
 
     /**
+     * Read one of the transients of the check: the network's on a network that works as one (3.1.0, PLAN 4.1)
+     *
+     * The sums WordPress.org publishes, the throttle of the version check and
+     * the one of the watchdog are the same for every site of a network, whose
+     * files are the same. Elsewhere, the site's own, as always.
+     *
+     * @since 3.1.0
+     *
+     * @param string $key Transient name.
+     * @return mixed
+     */
+    private static function cache_get( $key ) {
+        return Vigilante_Settings::network_tasks() ? get_site_transient( $key ) : get_transient( $key );
+    }
+
+    /**
+     * Write one of the transients of the check
+     *
+     * @since 3.1.0
+     *
+     * @param string $key        Transient name.
+     * @param mixed  $value      Value.
+     * @param int    $expiration Seconds.
+     */
+    private static function cache_set( $key, $value, $expiration ) {
+        if ( Vigilante_Settings::network_tasks() ) {
+            set_site_transient( $key, $value, $expiration );
+        } else {
+            set_transient( $key, $value, $expiration );
+        }
+    }
+
+    /**
+     * Delete one of the transients of the check
+     *
+     * @since 3.1.0
+     *
+     * @param string $key Transient name.
+     */
+    private static function cache_delete( $key ) {
+        if ( Vigilante_Settings::network_tasks() ) {
+            delete_site_transient( $key );
+        }
+        delete_transient( $key );
+    }
+
+    /**
+     * Whether this site checks the files, or reads what the main site checked (3.1.0, PLAN 4.1)
+     *
+     * Until 3.0.x every site of a network checked Vigilant's files and kept
+     * its own state, and a subsite that saw the new version before
+     * WordPress.org published its sums after an update reported it as not
+     * verifiable (Albert Calzada, 19 Sep 2026). On a network that works as one
+     * only the main site checks; the update itself runs there, where the
+     * updater's check anchors the new version.
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    public static function checks_here() {
+        return ! Vigilante_Settings::network_tasks() || Vigilante_Settings::owns_shared_files();
+    }
+
+    /**
      * Stored state.
      *
      * @return array
      */
     public function get_state() {
-        $state = get_option( self::STATE_OPTION, array() );
+        $state = Vigilante_Settings::task_option_get( self::STATE_OPTION, array() );
         return is_array( $state ) ? $state : array();
     }
 
@@ -976,6 +1050,13 @@ class Vigilante_Self_Integrity {
      * @param array $state State array.
      */
     private function save_state( $state ) {
+        // On a network that works as one the files are checked once, from the
+        // main site, and their state is the network's (3.1.0, PLAN 4.1).
+        if ( Vigilante_Settings::network_tasks() ) {
+            update_network_option( (int) get_main_network_id(), self::STATE_OPTION, $state );
+            return;
+        }
+
         if ( false === get_option( self::STATE_OPTION, false ) ) {
             add_option( self::STATE_OPTION, $state, '', false );
         } else {
@@ -1043,6 +1124,26 @@ class Vigilante_Self_Integrity {
      * @return array {status, findings, files_checked, anchors, rebaselined, downgraded}
      */
     public function run_check( $context = 'scan' ) {
+        // A subsite of a network that works as one reads what the main site
+        // checked, and never writes the network's state (3.1.0, PLAN 4.1).
+        if ( ! self::checks_here() ) {
+            $state = $this->get_state();
+
+            return array(
+                'status'           => isset( $state['last_status'] ) ? (string) $state['last_status'] : 'skipped',
+                'findings'         => isset( $state['findings'] ) && is_array( $state['findings'] ) ? $state['findings'] : array(),
+                'files_checked'    => isset( $state['files_checked'] ) ? (int) $state['files_checked'] : 0,
+                'anchors'          => isset( $state['anchors'] ) && is_array( $state['anchors'] ) ? $state['anchors'] : array(
+                    'manifest'    => false,
+                    'wporg'       => false,
+                    'fingerprint' => false,
+                ),
+                'rebaselined'      => false,
+                'manifest_adopted' => false,
+                'downgraded'       => false,
+            );
+        }
+
         $result = array(
             'status'        => 'disabled',
             'findings'      => array(),
@@ -1771,7 +1872,12 @@ class Vigilante_Self_Integrity {
      * @return array
      */
     private function filter_ignored_findings( $findings ) {
-        $ignored = get_option( 'vigilante_ignored_files', array() );
+        // The store of the scan (Vigilante_File_Integrity::stored_get(), which is
+        // only this call), read through the layer itself: this class is also
+        // loaded on its own, with class-settings.php and without the scan, by
+        // vigilante_verify_after_upgrade() and the probes of its harness, and
+        // there the scan class does not exist (3.1.0, phase 5).
+        $ignored = Vigilante_Settings::task_option_get( 'vigilante_ignored_files', array() );
         if ( empty( $ignored ) || ! is_array( $ignored ) ) {
             return $findings;
         }
@@ -1814,7 +1920,12 @@ class Vigilante_Self_Integrity {
      *                      request (see vigilante_mark_upgrader_wrote()).
      */
     public function handle_upgrader( $written = true ) {
-        if ( ! $this->is_enabled() ) {
+        // Not where nobody checks (a subsite of a network that works as one, or
+        // the main site of a secondary network): it cleared the network's
+        // cached checksums and logged the files as verified without having
+        // looked at them (blind round on self-protection, 3.1.0 phase 5). The
+        // main site sees the new version on its next pass.
+        if ( ! $this->is_enabled() || ! self::checks_here() ) {
             return;
         }
 
@@ -1855,7 +1966,7 @@ class Vigilante_Self_Integrity {
      * trigger. The same guard as Vigilante_Admin::run_migrations().
      */
     public function maybe_detect_version_change() {
-        if ( wp_doing_ajax() || wp_doing_cron() ) {
+        if ( wp_doing_ajax() || wp_doing_cron() || ! self::checks_here() ) {
             return;
         }
         if ( ! is_user_logged_in() || ! current_user_can( 'manage_options' ) ) {
@@ -1952,7 +2063,7 @@ class Vigilante_Self_Integrity {
      * core_updates_running()).
      */
     public function detect_version_change() {
-        if ( ! $this->is_enabled() || self::upgrade_check_pending() ) {
+        if ( ! $this->is_enabled() || self::upgrade_check_pending() || ! self::checks_here() ) {
             return;
         }
 
@@ -1977,13 +2088,13 @@ class Vigilante_Self_Integrity {
         // throttle allows an attempt, so a page of the dashboard does not read
         // the table for it while a change stays unresolved, and before the
         // throttle is set, so waiting does not use up the next attempt.
-        if ( get_transient( self::VERSION_CHECK_TRANSIENT ) ) {
+        if ( self::cache_get( self::VERSION_CHECK_TRANSIENT ) ) {
             return;
         }
         if ( self::core_updates_running() ) {
             return;
         }
-        set_transient( self::VERSION_CHECK_TRANSIENT, 1, self::VERSION_CHECK_THROTTLE );
+        self::cache_set( self::VERSION_CHECK_TRANSIENT, 1, self::VERSION_CHECK_THROTTLE );
 
         if ( '' === $stored_version ) {
             // Feature just arrived (fresh install handled by the activator,
@@ -2033,13 +2144,19 @@ class Vigilante_Self_Integrity {
         if ( wp_doing_ajax() || wp_doing_cron() ) {
             return;
         }
+        // On a network that works as one the watchdog runs on the main site,
+        // and its six hour turn is the network's: a subsite page spent it and
+        // left the main site without a pass (second blind round of 3.1.0).
+        if ( ! self::checks_here() ) {
+            return;
+        }
         if ( ! is_user_logged_in() || ! current_user_can( 'manage_options' ) ) {
             return;
         }
-        if ( ! $this->is_enabled() || get_transient( self::WATCHDOG_TRANSIENT ) ) {
+        if ( ! $this->is_enabled() || self::cache_get( self::WATCHDOG_TRANSIENT ) ) {
             return;
         }
-        set_transient( self::WATCHDOG_TRANSIENT, 1, 6 * HOUR_IN_SECONDS );
+        self::cache_set( self::WATCHDOG_TRANSIENT, 1, 6 * HOUR_IN_SECONDS );
         $this->run_watchdog();
     }
 
@@ -2568,6 +2685,13 @@ class Vigilante_Self_Integrity {
      * @return array
      */
     public static function display_state() {
+        // On a network that works as one there is one state, the network's,
+        // which only the main site writes (3.1.0, PLAN 4.1).
+        if ( Vigilante_Settings::network_tasks() ) {
+            $state = get_network_option( (int) get_main_network_id(), self::STATE_OPTION, array() );
+            return is_array( $state ) ? $state : array();
+        }
+
         $state = get_option( self::STATE_OPTION, array() );
         $state = is_array( $state ) ? $state : array();
         if ( ! is_multisite() ) {
@@ -3014,7 +3138,8 @@ class Vigilante_Self_Integrity {
      * stopped checking itself in silence is exactly what this release is about.
      */
     public function audit_off_state() {
-        if ( self::is_on() ) {
+        // Where the checks run only: see verify_hooks().
+        if ( self::is_on() || ! self::checks_here() ) {
             return;
         }
         $state   = $this->get_state();

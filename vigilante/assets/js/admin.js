@@ -7,6 +7,23 @@
 (function($) {
     'use strict';
 
+    // The network admin of a migrated network sends its requests to the main
+    // site's admin-ajax.php like any other screen, so each one says where it
+    // comes from: its saves go to the network settings (3.1.0). The server
+    // still decides with its own gates what the request may change.
+    if (typeof vigilanteAdmin !== 'undefined' && 'network' === vigilanteAdmin.context) {
+        $.ajaxPrefilter(function(options) {
+            if (options.url !== vigilanteAdmin.ajaxUrl) {
+                return;
+            }
+            if (typeof FormData !== 'undefined' && options.data instanceof FormData) {
+                options.data.append('vigilante_context', 'network');
+            } else if (typeof options.data === 'string') {
+                options.data += (options.data ? '&' : '') + 'vigilante_context=network';
+            }
+        });
+    }
+
     var Vigilante_Admin = {
 
         /**
@@ -16,6 +33,7 @@
             this.bindEvents();
             this.initModuleToggles();
             this.initFileIntegrityPagination();
+            this.initNetworkSitesTables();
 
             // Activity log pagination state
             this.logPage = 1;
@@ -29,6 +47,30 @@
         bindEvents: function() {
             // Save settings forms
             $(document).on('submit', '.vigilante-settings-form', this.handleFormSubmit.bind(this));
+
+            // The report of the migration to one configuration for the network (3.1.0, R2).
+            $(document).on('click', '.vigilante-dismiss-migration-report', function(e) {
+                e.preventDefault();
+                $.post(vigilanteAdmin.ajaxUrl, { action: 'vigilante_dismiss_migration_report', nonce: vigilanteAdmin.nonce }, function(response) {
+                    if (response && response.success) {
+                        $('.vigilante-migration-report').remove();
+                    } else {
+                        Vigilante_Admin.showNotice('error', (response && response.data) || vigilanteAdmin.strings.error);
+                    }
+                });
+            });
+            $(document).on('click', '.vigilante-confirm-network-2fa', function(e) {
+                e.preventDefault();
+                var $btn = $(this).prop('disabled', true);
+                $.post(vigilanteAdmin.ajaxUrl, { action: 'vigilante_confirm_network_2fa', nonce: vigilanteAdmin.nonce }, function(response) {
+                    if (response && response.success) {
+                        location.reload();
+                    } else {
+                        $btn.prop('disabled', false);
+                        Vigilante_Admin.showNotice('error', (response && response.data) || vigilanteAdmin.strings.error);
+                    }
+                });
+            });
 
             // Module toggles in dashboard
 
@@ -344,6 +386,12 @@
             $form.find('input[type="checkbox"]').each(function() {
                 var name = $(this).attr('name');
                 if (name && name.slice(-2) === '[]') {
+                    return;
+                }
+                // A disabled box is read-only here (a network setting seen
+                // from a site, 3.1.0): serializeArray() leaves it out, and so
+                // does this, or it would travel as 0 and look like a change.
+                if ($(this).is(':disabled')) {
                     return;
                 }
                 if (name && checkboxNames.indexOf(name) === -1) {
@@ -1991,6 +2039,77 @@
         handleLogFilter: function() {
             this.logPage = 1;
             this.loadActivityLogs();
+        },
+
+        /**
+         * Tables of sites of the network admin (R1 and R3): search as you type
+         * and page without reloading, like the Security Audit search (400 ms,
+         * from 3 characters, or empty to show every site). The server paints
+         * the rows (ajax_network_sites_table()), escaped there; an answer that
+         * arrives after a newer request is dropped.
+         */
+        initNetworkSitesTables: function() {
+            var self = this;
+            var timers = {};
+
+            $(document).on('input', '.vigilante-sites-block .vigilante-sites-search input[type="search"]', function() {
+                var $block = $(this).closest('.vigilante-sites-block');
+                var key = $block.data('table');
+                var term = $(this).val().trim();
+                clearTimeout(timers[key]);
+                timers[key] = setTimeout(function() {
+                    if (term.length >= 3 || term.length === 0) {
+                        self.loadSitesTable($block, 1, term);
+                    }
+                }, 400);
+            });
+
+            // Enter in the search submits its own form, which is printed outside
+            // the settings form (render_sites_block()): with JavaScript it loads
+            // the table here instead of reloading the page.
+            $(document).on('submit', 'form.vigilante-sites-search-form', function(e) {
+                e.preventDefault();
+                var $input = $('input[type="search"][form="' + this.id + '"]');
+                var $block = $input.closest('.vigilante-sites-block');
+                if (!$block.length) {
+                    return;
+                }
+                clearTimeout(timers[$block.data('table')]);
+                self.loadSitesTable($block, 1, $input.val().trim());
+            });
+
+            $(document).on('click', '.vigilante-sites-block .vigilante-sites-page-link', function(e) {
+                e.preventDefault();
+                var $block = $(this).closest('.vigilante-sites-block');
+                self.loadSitesTable($block, parseInt($(this).data('vgp'), 10) || 1, $block.find('.vigilante-sites-search input[type="search"]').val().trim());
+            });
+        },
+
+        loadSitesTable: function($block, paged, term) {
+            var seq = ($block.data('seq') || 0) + 1;
+            $block.data('seq', seq).addClass('is-loading');
+
+            $.post(vigilanteAdmin.ajaxUrl, {
+                action: 'vigilante_network_sites_table',
+                nonce: vigilanteAdmin.nonce,
+                table: $block.data('table'),
+                paged: paged,
+                s: term
+            }).done(function(response) {
+                if ($block.data('seq') !== seq || !response || !response.success || !response.data) {
+                    return;
+                }
+                if ('string' === typeof response.data.pager) {
+                    $block.find('.vigilante-sites-pager').replaceWith(response.data.pager);
+                }
+                if ('string' === typeof response.data.table) {
+                    $block.find('.vigilante-sites-results').html(response.data.table);
+                }
+            }).always(function() {
+                if ($block.data('seq') === seq) {
+                    $block.removeClass('is-loading');
+                }
+            });
         },
 
         /**
@@ -4142,7 +4261,7 @@
         },
 
         makeUnit: function(el, heading, kind, parent, members) {
-            var label = $(heading).clone().find('.vigilante-method-badge, .vigilante-badge, .dashicons').remove().end().text().replace(/\s+/g, ' ').trim();
+            var label = $(heading).clone().find('.vigilante-method-badge, .vigilante-badge, .vigilante-scope-badge, .dashicons').remove().end().text().replace(/\s+/g, ' ').trim();
             var base = parent ? parent.key + ':' : '';
             var key = base + (kind === 'section' && el.id ? el.id : this.slug(label));
             var unit = {
@@ -4689,6 +4808,15 @@
         init: function() {
             this.$root = $('#vigilante-analyzer');
             if (!this.$root.length) {
+                // The network admin of a migrated network has only the weekly
+                // settings, in Network sites (G15 of 3.1.0), saved the same way.
+                var $networkWeekly = $('#vigilante-section-network-weekly');
+                if ($networkWeekly.length) {
+                    this.$root = $networkWeekly;
+                    $(document).on('change',
+                        '.vigilante-analyzer-weekly input[type="checkbox"]',
+                        this.handleSettingsChange.bind(this));
+                }
                 // Widget not present on this page — still run hash focus in case a fix link was followed.
                 this.hashFocusFlash();
                 return;
@@ -4894,6 +5022,9 @@
                     '<span class="dashicons dashicons-clock" aria-hidden="true"></span>'
                     + this.esc(justNow)
                 );
+                // A scan just ran, so the weekly check of this site is no
+                // longer late (3.1.0).
+                $root.find('[data-role="overdue"]').remove();
             }
 
             // Per-category rows: quality pill, state counts, score, bar, and check rows.

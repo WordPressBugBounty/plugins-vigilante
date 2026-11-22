@@ -119,7 +119,7 @@ trait Vigilante_Admin_Ajax {
             }
 
             // Update stored scan results to remove the approved file
-            $last_results = get_option( 'vigilante_last_integrity_results', array() );
+            $last_results = Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_results', array() );
             if ( ! empty( $last_results['modified'] ) ) {
                 $last_results['modified'] = array_values(
                     array_filter(
@@ -129,7 +129,7 @@ trait Vigilante_Admin_Ajax {
                         }
                     )
                 );
-                update_option( 'vigilante_last_integrity_results', $last_results );
+                Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $last_results );
             }
 
             wp_send_json_success( array(
@@ -222,6 +222,14 @@ trait Vigilante_Admin_Ajax {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
+        // On a migrated network the lists are each site's own and the network
+        // admin edits the network settings: store_from_screen() keeps the lists
+        // of the main site as they were, so this answered "added" and stored
+        // nothing (3.1.0, first blind round of phase 5).
+        if ( 'network' === $this->screen_context() ) {
+            wp_send_json_error( __( 'Each site keeps its own IP and User-Agent lists, so nothing is added from the network admin. Open the site from Network sites and add it in its Firewall tab.', 'vigilante' ) );
+        }
+
         $value     = isset( $_POST['value'] ) ? sanitize_text_field( wp_unslash( $_POST['value'] ) ) : '';
         $list_type = isset( $_POST['list_type'] ) ? sanitize_key( $_POST['list_type'] ) : '';
         $item_type = isset( $_POST['item_type'] ) ? sanitize_key( $_POST['item_type'] ) : '';
@@ -295,7 +303,7 @@ trait Vigilante_Admin_Ajax {
         $removed_from_opposite = false;
 
         // Save
-        $all_options = get_option( Vigilante_Settings::OPTION_NAME, array() );
+        $all_options = Vigilante_Settings::get_stored( array() );
         if ( ! isset( $all_options['firewall'] ) ) {
             $all_options['firewall'] = array();
         }
@@ -324,8 +332,17 @@ trait Vigilante_Admin_Ajax {
             wp_send_json_error( Vigilante_Settings::get_shared_files_notice() );
         }
 
-        wp_cache_delete( Vigilante_Settings::OPTION_NAME, 'options' );
-        update_option( Vigilante_Settings::OPTION_NAME, $all_options );
+        // On a migrated network those lists say nothing, and the same rule is
+        // asked of the per-site setting itself (3.1.0): refused before writing,
+        // as above, so a half written pair never happens.
+        if ( Vigilante_Settings::network_config_active()
+            && ( ! Vigilante_Settings::may_write_site_key( 'firewall.' . $option_key )
+                || ( $removed_from_opposite && ! Vigilante_Settings::may_write_site_key( 'firewall.' . $opposite_key ) ) ) ) {
+            wp_send_json_error( Vigilante_Settings::get_shared_files_notice() );
+        }
+
+        Vigilante_Settings::flush_stored_cache();
+        $this->store_from_screen( $all_options );
         $this->settings->clear_cache();
 
         // Whitelist entries feed the .htaccess exception conditions (Server
@@ -1358,10 +1375,30 @@ trait Vigilante_Admin_Ajax {
     /**
      * AJAX: Activate Under Attack mode
      */
+    /**
+     * Whether this request may not switch Under Attack on or off
+     *
+     * On a migrated network the mode hardens the network settings and applies
+     * to every site, so it is switched from the network admin, by a network
+     * administrator (3.4 of the 3.1.0 plan). Both calls are written out for
+     * the surface inventory.
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    private function under_attack_locked() {
+        if ( ! is_multisite() || ! Vigilante_Settings::network_tasks() ) {
+            return false;
+        }
+
+        return 'network' !== $this->screen_context() || ! current_user_can( 'manage_network_options' );
+    }
+
     public function ajax_activate_under_attack() {
         check_ajax_referer( 'vigilante_admin_nonce', 'nonce' );
 
-        if ( ! current_user_can( 'manage_options' ) ) {
+        if ( ! current_user_can( 'manage_options' ) || $this->under_attack_locked() ) {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
@@ -1390,7 +1427,7 @@ trait Vigilante_Admin_Ajax {
     public function ajax_deactivate_under_attack() {
         check_ajax_referer( 'vigilante_admin_nonce', 'nonce' );
 
-        if ( ! current_user_can( 'manage_options' ) ) {
+        if ( ! current_user_can( 'manage_options' ) || $this->under_attack_locked() ) {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
@@ -1622,6 +1659,12 @@ trait Vigilante_Admin_Ajax {
 
         if ( ! current_user_can( 'manage_options' ) ) {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
+
+        // On a network a rate limit block covers every site (B146): lifting
+        // it is the network administrator's call, not one site's.
+        if ( is_multisite() && ! current_user_can( 'manage_network_options' ) ) {
+            wp_send_json_error( self::network_blocks_note( true ) );
         }
 
         $ip = isset( $_POST['ip'] ) ? sanitize_text_field( wp_unslash( $_POST['ip'] ) ) : '';

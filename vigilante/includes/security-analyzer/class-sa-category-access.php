@@ -209,7 +209,13 @@ class Vigilante_SA_Category_Access {
         // here too, read with the same two conditions and from what it has
         // stored, as the login does.
         if ( ! $asks && is_multisite() ) {
-            $main = get_blog_option( get_main_site_id(), Vigilante_Settings::OPTION_NAME, array() );
+            // This file loads late, from disk: in the cron run in which
+            // WordPress updates Vigilant the class in memory is the old one,
+            // which does not have get_main_stored() (3.1.0); it read the main
+            // site's own option, which is what this falls back to.
+            $main = method_exists( 'Vigilante_Settings', 'get_main_stored' )
+                ? Vigilante_Settings::get_main_stored()
+                : get_blog_option( (int) get_main_site_id(), 'vigilante_options', array() );
 
             if ( is_array( $main )
                 && ! empty( $main['modules']['login_security'] )

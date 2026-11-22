@@ -160,7 +160,13 @@ class Vigilante_Under_Attack {
         $expires_at = ( $status['activated_at'] ?? 0 ) + ( $status['duration'] ?? 0 );
 
         if ( $expires_at <= time() ) {
-            $this->deactivate( 'expired' );
+            // Putting the settings back is a write of the network settings, which
+            // only the main site may make (Vigilante_Settings::store()): another
+            // site of a migrated network stops applying the mode and leaves the
+            // rest to the next request of the main site.
+            if ( ! Vigilante_Settings::network_tasks() || Vigilante_Settings::owns_shared_files() ) {
+                $this->deactivate( 'expired' );
+            }
             return false;
         }
 
@@ -174,7 +180,9 @@ class Vigilante_Under_Attack {
      */
     public function get_status() {
         if ( null === $this->status ) {
-            $this->status = get_option( self::OPTION_NAME, array(
+            // On a migrated network the mode is the network's, as the
+            // settings it hardens (3.4 of the 3.1.0 plan).
+            $this->status = Vigilante_Settings::task_option_get( self::OPTION_NAME, array(
                 'active'           => false,
                 'activated_at'     => 0,
                 'duration'         => self::DEFAULT_DURATION,
@@ -220,7 +228,7 @@ class Vigilante_Under_Attack {
         // changes the user makes to vigilante_options while the mode is active
         // will be reverted when the mode ends. The admin UI shows a banner
         // warning about this.
-        $previous_options = get_option( Vigilante_Settings::OPTION_NAME, array() );
+        $previous_options = Vigilante_Settings::get_stored( array() );
         $previous_preset  = get_option( 'vigilante_active_preset', '' );
 
         // Generate a secret for HMAC cookie signing
@@ -235,7 +243,7 @@ class Vigilante_Under_Attack {
             'previous_preset'  => $previous_preset,
         );
 
-        $result = update_option( self::OPTION_NAME, $status );
+        $result = Vigilante_Settings::task_option_update( self::OPTION_NAME, $status );
         $this->status = null;
 
         if ( $result ) {
@@ -297,7 +305,14 @@ class Vigilante_Under_Attack {
 
         if ( is_array( $previous_options ) && ! empty( $previous_options ) ) {
             $previous_options = $this->keep_file_settings_changed_meanwhile( $previous_options, $current_status );
-            update_option( Vigilante_Settings::OPTION_NAME, $previous_options );
+
+            // Putting back what the mode changed is no decision of whoever
+            // switches it off or of the request that finds it expired, so it
+            // is a 'system' write. On a migrated network store() still only
+            // lets the site that owns the shared files write the network
+            // settings, so a subsite puts back its own per-site ones and
+            // nothing else.
+            Vigilante_Settings::store( $previous_options, array( 'system' => true ) );
         }
         if ( null !== $previous_preset ) {
             if ( '' === $previous_preset ) {
@@ -316,7 +331,7 @@ class Vigilante_Under_Attack {
             'previous_preset'  => null,
         );
 
-        $result = update_option( self::OPTION_NAME, $status );
+        $result = Vigilante_Settings::task_option_update( self::OPTION_NAME, $status );
         $this->status = null;
 
         if ( $result ) {
@@ -484,7 +499,7 @@ class Vigilante_Under_Attack {
         // changed while the mode was on.
         $hardened = Vigilante_Settings::keep_locked_file_settings( $hardened, $base_options );
 
-        update_option( Vigilante_Settings::OPTION_NAME, $hardened );
+        Vigilante_Settings::store( $hardened );
         $this->settings->clear_cache();
         $this->remember_applied_file_settings();
 
@@ -502,14 +517,14 @@ class Vigilante_Under_Attack {
      * @since 2.11.7
      */
     private function remember_applied_file_settings() {
-        $status = get_option( self::OPTION_NAME, array() );
+        $status = Vigilante_Settings::task_option_get( self::OPTION_NAME, array() );
 
         if ( ! is_array( $status ) || empty( $status['active'] ) ) {
             return;
         }
 
-        $status['applied_file_settings'] = self::file_settings_values( get_option( Vigilante_Settings::OPTION_NAME, array() ) );
-        update_option( self::OPTION_NAME, $status );
+        $status['applied_file_settings'] = self::file_settings_values( Vigilante_Settings::get_stored( array() ) );
+        Vigilante_Settings::task_option_update( self::OPTION_NAME, $status );
         $this->status = null;
     }
 
@@ -543,7 +558,7 @@ class Vigilante_Under_Attack {
             return $previous;
         }
 
-        $current = get_option( Vigilante_Settings::OPTION_NAME, array() );
+        $current = Vigilante_Settings::get_stored( array() );
         $current = is_array( $current ) ? $current : array();
 
         if ( ! isset( $status['applied_file_settings'] ) || ! is_array( $status['applied_file_settings'] ) ) {
@@ -603,6 +618,20 @@ class Vigilante_Under_Attack {
                 $keys[ $section ] = $list;
             } elseif ( is_array( $keys[ $section ] ) ) {
                 $keys[ $section ] = array_values( array_unique( array_merge( $keys[ $section ], $list ) ) );
+            }
+        }
+
+        /*
+         * On a migrated network every setting but the per-site ones is shared
+         * by the whole network, not only those that reach a file, so a
+         * network administrator's change made while the mode was on is kept
+         * for all of them (3.1.0).
+         */
+        if ( Vigilante_Settings::network_config_active() ) {
+            $keys = array();
+
+            foreach ( Vigilante_Settings::effective( $options ) as $section => $data ) {
+                $keys[ $section ] = is_array( $data ) ? array_keys( $data ) : true;
             }
         }
 
@@ -1585,8 +1614,17 @@ class Vigilante_Under_Attack {
             $body .= Vigilante_Email_Template::data_table( array(
                 __( 'Duration', 'vigilante' ) => $hours . ' ' . __( 'hours', 'vigilante' ),
             ) );
-            $body .= Vigilante_Email_Template::p( __( 'The mode will automatically deactivate when the timer expires. You can manually deactivate it from the Vigilant dashboard.', 'vigilante' ) );
-            $body .= Vigilante_Email_Template::button( admin_url( 'admin.php?page=vigilante&tab=dashboard#vigilante-section-dashboard-under-attack' ), __( 'Go to dashboard', 'vigilante' ) );
+            // On a migrated network the switch is in the network admin, on
+            // Network sites below the module switches (G9 of the 3.1.0 sketches,
+            // moved there from Settings & Tools on 19 Nov 2026): a site's
+            // Dashboard has none, so the email says where it is (phase 5).
+            if ( Vigilante_Settings::network_config_active() ) {
+                $body .= Vigilante_Email_Template::p( __( 'The mode will automatically deactivate when the timer expires, on every site of the network. You can deactivate it earlier in Network Admin › Vigilant › Network sites.', 'vigilante' ) );
+                $body .= Vigilante_Email_Template::button( network_admin_url( 'admin.php?page=vigilante&tab=network-sites#vigilante-section-dashboard-under-attack' ), __( 'Go to Network sites', 'vigilante' ) );
+            } else {
+                $body .= Vigilante_Email_Template::p( __( 'The mode will automatically deactivate when the timer expires. You can manually deactivate it from the Vigilant dashboard.', 'vigilante' ) );
+                $body .= Vigilante_Email_Template::button( admin_url( 'admin.php?page=vigilante&tab=dashboard#vigilante-section-dashboard-under-attack' ), __( 'Go to dashboard', 'vigilante' ) );
+            }
 
             $title = __( 'Under Attack mode activated', 'vigilante' );
             $alert = true;
@@ -1597,7 +1635,11 @@ class Vigilante_Under_Attack {
                 $site_name
             );
 
-            $body  = Vigilante_Email_Template::success_box( __( 'Under Attack mode has been deactivated. Your site is now operating with normal security settings.', 'vigilante' ) );
+            $body  = Vigilante_Email_Template::success_box(
+                Vigilante_Settings::network_config_active()
+                    ? __( 'Under Attack mode has been deactivated. Every site of the network is back to its normal security settings.', 'vigilante' )
+                    : __( 'Under Attack mode has been deactivated. Your site is now operating with normal security settings.', 'vigilante' )
+            );
 
             $title = __( 'Under Attack mode deactivated', 'vigilante' );
             $alert = false;

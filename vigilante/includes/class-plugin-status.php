@@ -122,6 +122,16 @@ class Vigilante_Plugin_Status {
      * Ensure the daily cron is registered.
      */
     private function schedule_cron() {
+        // On a network that works as one, the plugins are the network's and
+        // the main site checks them (#78, PLAN 4.3): a subsite drops the check
+        // it had scheduled in 3.0.x.
+        if ( Vigilante_Settings::network_tasks() && ! Vigilante_Settings::owns_shared_files() ) {
+            if ( wp_next_scheduled( self::CRON_HOOK ) ) {
+                wp_clear_scheduled_hook( self::CRON_HOOK );
+            }
+            return;
+        }
+
         if ( ! wp_next_scheduled( self::CRON_HOOK ) ) {
             wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', self::CRON_HOOK );
         }
@@ -133,6 +143,12 @@ class Vigilante_Plugin_Status {
      * the early-exit here is the actual gate.
      */
     public function run_scheduled_check() {
+        // A subsite of a network that works as one does not check (#78): the
+        // main site does, for the network.
+        if ( Vigilante_Settings::network_tasks() && ! Vigilante_Settings::owns_shared_files() ) {
+            return;
+        }
+
         if ( ! $this->is_enabled() ) {
             return;
         }
@@ -207,8 +223,8 @@ class Vigilante_Plugin_Status {
             }
         }
 
-        update_option( self::STATE_OPTION, $state, false );
-        update_option( self::LAST_CHECK_OPTION, time(), false );
+        Vigilante_Settings::task_option_update( self::STATE_OPTION, $state, false );
+        Vigilante_Settings::task_option_update( self::LAST_CHECK_OPTION, time(), false );
 
         // Auto-purge ignored slugs whose current state is no longer in an
         // alert tier (closed/removed). The "Ignore" decision applies to a
@@ -226,7 +242,7 @@ class Vigilante_Plugin_Status {
                 }
             }
             if ( count( $still_alert ) !== count( $ignored ) ) {
-                update_option( self::IGNORED_OPTION, array_values( $still_alert ), false );
+                Vigilante_Settings::task_option_update( self::IGNORED_OPTION, array_values( $still_alert ), false );
             }
         }
 
@@ -717,7 +733,7 @@ class Vigilante_Plugin_Status {
      * @return array
      */
     public function get_state() {
-        $state = get_option( self::STATE_OPTION, array() );
+        $state = Vigilante_Settings::task_option_get( self::STATE_OPTION, array() );
         return is_array( $state ) ? $state : array();
     }
 
@@ -775,7 +791,7 @@ class Vigilante_Plugin_Status {
      * @return array
      */
     public function get_ignored_slugs() {
-        $ignored = get_option( self::IGNORED_OPTION, array() );
+        $ignored = Vigilante_Settings::task_option_get( self::IGNORED_OPTION, array() );
         return is_array( $ignored ) ? $ignored : array();
     }
 
@@ -793,7 +809,7 @@ class Vigilante_Plugin_Status {
         $ignored = $this->get_ignored_slugs();
         if ( ! in_array( $slug, $ignored, true ) ) {
             $ignored[] = $slug;
-            update_option( self::IGNORED_OPTION, $ignored, false );
+            Vigilante_Settings::task_option_update( self::IGNORED_OPTION, $ignored, false );
         }
         return true;
     }
@@ -813,7 +829,7 @@ class Vigilante_Plugin_Status {
         $key     = array_search( $slug, $ignored, true );
         if ( false !== $key ) {
             unset( $ignored[ $key ] );
-            update_option( self::IGNORED_OPTION, array_values( $ignored ), false );
+            Vigilante_Settings::task_option_update( self::IGNORED_OPTION, array_values( $ignored ), false );
         }
         return true;
     }
@@ -822,7 +838,7 @@ class Vigilante_Plugin_Status {
      * Drop the entire ignore list.
      */
     public function clear_ignored() {
-        delete_option( self::IGNORED_OPTION );
+        Vigilante_Settings::task_option_delete( self::IGNORED_OPTION );
     }
 
     /**
@@ -831,7 +847,7 @@ class Vigilante_Plugin_Status {
      * @return int Unix timestamp (0 if never run).
      */
     public function get_last_check_time() {
-        return (int) get_option( self::LAST_CHECK_OPTION, 0 );
+        return (int) Vigilante_Settings::task_option_get( self::LAST_CHECK_OPTION, 0 );
     }
 
     /**
@@ -843,8 +859,8 @@ class Vigilante_Plugin_Status {
      * Plugins" button is the explicit way to drop ignores.
      */
     public function clear_results() {
-        delete_option( self::STATE_OPTION );
-        delete_option( self::LAST_CHECK_OPTION );
+        Vigilante_Settings::task_option_delete( self::STATE_OPTION );
+        Vigilante_Settings::task_option_delete( self::LAST_CHECK_OPTION );
     }
 
     /**

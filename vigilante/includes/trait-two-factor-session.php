@@ -579,7 +579,66 @@ trait Vigilante_Two_Factor_Session {
         return array(
             'noticed' => is_array( $state ) && isset( $state['noticed'] ) ? absint( $state['noticed'] ) : 0,
             'since'   => is_array( $state ) && isset( $state['since'] ) ? absint( $state['since'] ) : 0,
+            'pass'    => is_array( $state ) && isset( $state['pass'] ) && is_string( $state['pass'] ) ? $state['pass'] : '',
         );
+    }
+
+    /**
+     * Start the day of wrong codes again if the password changed where Vigilant did not see it (B132)
+     *
+     * The day starts again when the password changes, through the hooks of
+     * vigilante.php. On a network where Vigilant is active only on some sites,
+     * a password changed on a site where it is not loaded fires none of them,
+     * and the holder could stay stopped for up to a day. So the mark keeps a
+     * digest of the stored password hash (never the hash), and the count
+     * compares it: a different one means the password changed since the day
+     * began. WordPress storing the same password with a newer hash at login
+     * also changes it, once per account and per change of algorithm, and that
+     * gives whoever logged in one more day, as the hooks do before 6.7.
+     *
+     * @since 3.1.0
+     *
+     * @param int $user_id User ID.
+     * @return int Start of the day of tries, 0 when none.
+     */
+    private function sync_password_day( $user_id ) {
+        $state  = $this->account_lock_state( $user_id );
+        $digest = function_exists( 'vigilante_two_factor_password_digest' ) ? vigilante_two_factor_password_digest( $user_id ) : '';
+
+        if ( '' === $digest ) {
+            return $state['since'];
+        }
+
+        if ( '' === $state['pass'] ) {
+            // The first count with this mark: note the password it is counting for.
+            update_user_meta(
+                absint( $user_id ),
+                'vigilante_2fa_lock',
+                array(
+                    'noticed' => $state['noticed'],
+                    'since'   => $state['since'],
+                    'pass'    => $digest,
+                )
+            );
+            return $state['since'];
+        }
+
+        if ( hash_equals( $state['pass'], $digest ) ) {
+            return $state['since'];
+        }
+
+        $now = time();
+        update_user_meta(
+            absint( $user_id ),
+            'vigilante_2fa_lock',
+            array(
+                'noticed' => 0,
+                'since'   => $now,
+                'pass'    => $digest,
+            )
+        );
+
+        return $now;
     }
 
     /**
@@ -604,7 +663,7 @@ trait Vigilante_Two_Factor_Session {
 
         $since = time() - ( $day ? DAY_IN_SECONDS : $this->account_failure_window() );
         if ( $day ) {
-            $since = max( $since, $this->account_lock_state( $user_id )['since'] );
+            $since = max( $since, $this->sync_password_day( $user_id ) );
         }
 
         $stamps = array();

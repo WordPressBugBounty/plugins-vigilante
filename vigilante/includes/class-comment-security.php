@@ -83,6 +83,15 @@ class Vigilante_Comment_Security {
             add_filter( 'pings_open', '__return_false', 9999 );
         }
 
+        // Require Moderation is applied through the option WordPress reads,
+        // comment_moderation, which is each site's own. On a migrated network
+        // the setting is the network's, and saving it wrote that option only on
+        // the site that saved (3.1.0, first blind round of phase 5): while the
+        // network asks for moderation, every site reads it on.
+        if ( ! empty( $this->options['require_comment_moderation'] ) && is_multisite() && Vigilante_Settings::network_config_active() ) {
+            add_filter( 'pre_option_comment_moderation', array( __CLASS__, 'network_requires_moderation' ) );
+        }
+
         // Close old comments (high priority to override WP native if needed)
         if ( ! empty( $this->options['close_old_comments'] ) ) {
             add_filter( 'comments_open', array( $this, 'close_old_comments' ), 9999, 2 );
@@ -108,6 +117,17 @@ class Vigilante_Comment_Security {
         if ( ! empty( $this->options['block_ips'] ) ) {
             add_filter( 'preprocess_comment', array( $this, 'check_blocked_ips' ) );
         }
+    }
+
+    /**
+     * The value of comment_moderation while a migrated network asks for it
+     *
+     * @since 3.1.0
+     *
+     * @return string
+     */
+    public static function network_requires_moderation() {
+        return '1';
     }
 
     /**

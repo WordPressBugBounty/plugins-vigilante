@@ -1334,19 +1334,37 @@ class Vigilante_Activity_Log {
      * Cleanup old logs based on retention settings (uses fresh options)
      */
     public function cleanup_old_logs() {
-        $options        = $this->get_current_options();
+        self::cleanup_logs_of_current_site( $this->get_current_options(), $this->database );
+    }
+
+    /**
+     * Apply the retention to the log of the site in force, without building the class
+     *
+     * The constructor hooks the logging into WordPress, so the daily
+     * maintenance of the main site, which applies the retention of every site
+     * of a network that works as one (Vigilante_Network_Tasks, 3.1.0), cannot
+     * build one per site without logging every event of the request once more
+     * per site.
+     *
+     * @since 3.1.0
+     *
+     * @param array              $options  The activity_log settings.
+     * @param Vigilante_Database $database Database, on the site in force.
+     */
+    public static function cleanup_logs_of_current_site( $options, $database ) {
+        $options        = is_array( $options ) ? $options : array();
         $retention_days = absint( $options['retention_days'] ?? 30 );
         $max_entries    = absint( $options['max_entries'] ?? 10000 );
 
         // Delete by age
-        $this->database->cleanup_old_activity_logs( $retention_days );
+        $database->cleanup_old_activity_logs( $retention_days );
 
         // Delete by count if needed
-        $count = $this->database->get_activity_logs_count();
+        $count = $database->get_activity_logs_count();
         if ( $count > $max_entries ) {
             $to_delete = $count - $max_entries;
             global $wpdb;
-            $table = $this->database->get_activity_log_table();
+            $table = $database->get_activity_log_table();
 
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
             $wpdb->query(

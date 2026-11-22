@@ -1441,7 +1441,14 @@ class Vigilante_File_Integrity {
      * @since 2.11.8
      */
     private function redact_stored_results() {
-        $results = get_option( 'vigilante_last_integrity_results' );
+        // On a network that works as one, the results are the network's and
+        // only the main site writes them (#78): a subsite would strip the lines
+        // the main site keeps for the network administrator.
+        if ( Vigilante_Settings::network_tasks() && ! Vigilante_Settings::owns_shared_files() ) {
+            return;
+        }
+
+        $results = self::stored_get( 'vigilante_last_integrity_results' );
 
         if ( ! is_array( $results ) || empty( $results['modified'] ) || ! is_array( $results['modified'] ) ) {
             return;
@@ -1497,7 +1504,7 @@ class Vigilante_File_Integrity {
         }
 
         if ( $changed ) {
-            update_option( 'vigilante_last_integrity_results', $results );
+            self::stored_update( 'vigilante_last_integrity_results', $results );
         }
     }
 
@@ -1850,6 +1857,196 @@ class Vigilante_File_Integrity {
     );
 
     /**
+     * Read one of the options the scan keeps: its results, its date and the ignore list (#78)
+     *
+     * On a network that works as one (Vigilante_Settings::network_tasks()) the
+     * main site scans the files for every site, and what the scan keeps is the
+     * network's: until 3.0.x each subsite scanned the same files on its own and
+     * kept the same findings, measured on 19 Nov 2026 in a subdirectory network
+     * (three sites, 7,845 files and 4 findings each, about 13 seconds and 24
+     * requests to WordPress.org each). Everywhere else it is the site's own
+     * option, as always. The ignore list is read in the same query as the
+     * network configuration (Vigilante_Settings::prime_network()).
+     *
+     * @since 3.1.0
+     *
+     * @param string $name    Option name.
+     * @param mixed  $default Value when there is none.
+     * @return mixed
+     */
+    public static function stored_get( $name, $default = false ) {
+        return Vigilante_Settings::task_option_get( $name, $default );
+    }
+
+    /**
+     * Write one of the options the scan keeps
+     *
+     * @since 3.1.0
+     *
+     * @param string    $name     Option name.
+     * @param mixed     $value    Value.
+     * @param bool|null $autoload Autoload of the site option, as update_option() takes it.
+     * @return bool
+     */
+    public static function stored_update( $name, $value, $autoload = null ) {
+        return Vigilante_Settings::task_option_update( $name, $value, $autoload );
+    }
+
+    /**
+     * Delete one of the options the scan keeps
+     *
+     * @since 3.1.0
+     *
+     * @param string $name Option name.
+     * @return bool
+     */
+    public static function stored_delete( $name ) {
+        return Vigilante_Settings::task_option_delete( $name );
+    }
+
+    /**
+     * The folder of a site's uploads, as the scan names paths (relative to the WordPress root, with a slash at the end)
+     *
+     * @since 3.1.0
+     *
+     * @param int $blog_id Site; 0 for the current one.
+     * @return string Empty when it cannot be told.
+     */
+    public static function uploads_prefix( $blog_id = 0 ) {
+        $blog_id = $blog_id ? (int) $blog_id : get_current_blog_id();
+        $switch  = is_multisite() && get_current_blog_id() !== $blog_id;
+
+        if ( $switch ) {
+            switch_to_blog( $blog_id );
+        }
+        $dir = wp_upload_dir( null, false );
+        if ( $switch ) {
+            restore_current_blog();
+        }
+
+        $base = isset( $dir['basedir'] ) ? wp_normalize_path( (string) $dir['basedir'] ) : '';
+        $root = wp_normalize_path( ABSPATH );
+
+        if ( '' === $base || 0 !== strpos( $base, $root ) ) {
+            return '';
+        }
+
+        return trailingslashit( ltrim( substr( $base, strlen( $root ) ), '/' ) );
+    }
+
+    /**
+     * Whether a path of the scan is in the current site's own uploads (#78)
+     *
+     * A subsite's are under uploads/sites/N/. The main site's are its uploads
+     * folder without the sites/ folder inside it, which holds every other
+     * site's.
+     *
+     * @since 3.1.0
+     *
+     * @param string $file Path as the scan names it.
+     * @return bool
+     */
+    public static function is_own_path( $file ) {
+        $own = self::uploads_prefix();
+
+        if ( '' === $own || 0 !== strpos( (string) $file, $own ) ) {
+            return false;
+        }
+
+        return ! ( is_main_site() && 0 === strpos( substr( (string) $file, strlen( $own ) ), 'sites/' ) );
+    }
+
+    /**
+     * Whether the current user may ignore, stop ignoring or clear a finding about this path (#78)
+     *
+     * On a network that works as one, the findings are the network's. What is
+     * in a site's own uploads is that site's administrator's to judge; the
+     * rest (core, the root, plugins, themes and every other site's uploads)
+     * takes a network administrator. Elsewhere, as in 3.0.x: whoever reached
+     * the handler, which asked for manage_options already.
+     *
+     * @since 3.1.0
+     *
+     * @param string $file Path as the scan names it.
+     * @return bool
+     */
+    public static function can_act_on_path( $file ) {
+        if ( ! Vigilante_Settings::network_tasks() || current_user_can( 'manage_network_options' ) ) {
+            return true;
+        }
+
+        return self::is_own_path( $file );
+    }
+
+    /**
+     * The stored results as the current user may see them (#78, S5 of the 3.1.0 mockups)
+     *
+     * A network administrator sees everything. Anyone else, on a network that
+     * works as one, sees the findings in their own site's uploads in detail;
+     * the rest is only counted, because a path like wp-content/x.php in the
+     * root is not that site's information (decided by Fernando on 19 Nov 2026).
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $results Stored results.
+     * @return array { mixed results, int hidden: findings left out }
+     */
+    public static function results_for_viewer( $results ) {
+        if ( ! is_array( $results ) || ! Vigilante_Settings::network_tasks() || current_user_can( 'manage_network_options' ) ) {
+            return array(
+                'results' => $results,
+                'hidden'  => 0,
+            );
+        }
+
+        $hidden = 0;
+        foreach ( array( 'modified', 'missing', 'suspicious', 'extra', 'new' ) as $bucket ) {
+            if ( empty( $results[ $bucket ] ) || ! is_array( $results[ $bucket ] ) ) {
+                continue;
+            }
+            $kept = array();
+            foreach ( $results[ $bucket ] as $item ) {
+                $path = is_array( $item ) ? (string) ( $item['file'] ?? $item['path'] ?? '' ) : (string) $item;
+                if ( self::is_own_path( $path ) ) {
+                    $kept[] = $item;
+                } else {
+                    ++$hidden;
+                }
+            }
+            $results[ $bucket ] = $kept;
+        }
+
+        // What the scan could not read or check names folders, plugins and
+        // themes of the whole installation, the other sites' uploads among
+        // them (second blind round of 3.1.0, phase 5). Only the lines about
+        // this site's uploads stay; the scan still reads as partial.
+        $own = self::uploads_prefix();
+        if ( ! empty( $results['errors'] ) && is_array( $results['errors'] ) ) {
+            $kept = array();
+            foreach ( $results['errors'] as $line ) {
+                // Not counted in $hidden, which counts findings.
+                if ( '' !== $own && false !== strpos( (string) $line, $own ) && false === strpos( (string) $line, $own . 'sites/' ) ) {
+                    $kept[] = $line;
+                }
+            }
+            if ( count( $kept ) < count( $results['errors'] ) ) {
+                $results['incomplete'] = true;
+            }
+            $results['errors'] = $kept;
+        }
+        foreach ( array( 'unverified', 'not_checked', 'checked_folders' ) as $key ) {
+            if ( isset( $results[ $key ] ) ) {
+                $results[ $key ] = array();
+            }
+        }
+
+        return array(
+            'results' => $results,
+            'hidden'  => $hidden,
+        );
+    }
+
+    /**
      * Constructor
      *
      * @param Vigilante_Settings          $settings     Settings instance.
@@ -1862,7 +2059,7 @@ class Vigilante_File_Integrity {
         $this->activity_log  = $activity_log;
         $this->options       = $settings ? $settings->get_section( 'file_integrity' ) : array();
         $this->wp_version    = get_bloginfo( 'version' );
-        $this->ignored_files = get_option( 'vigilante_ignored_files', array() );
+        $this->ignored_files = self::stored_get( 'vigilante_ignored_files', array() );
     }
 
     /**
@@ -1879,8 +2076,16 @@ class Vigilante_File_Integrity {
      * @since 2.11.4
      */
     public function init_hooks() {
-        // Schedule automated scans only if options available
-        if ( ! empty( $this->options['auto_scan'] ) ) {
+        // On a network that works as one, only the main site scans, for every
+        // site (#78). A subsite drops the scan it had scheduled in 3.0.x the
+        // first time it loads; the daily maintenance of the main site also
+        // clears it on the subsites nobody visits (Vigilante_Network_Tasks).
+        if ( Vigilante_Settings::network_tasks() && ! Vigilante_Settings::owns_shared_files() ) {
+            if ( wp_next_scheduled( 'vigilante_file_integrity_scan' ) ) {
+                wp_clear_scheduled_hook( 'vigilante_file_integrity_scan' );
+            }
+        } elseif ( ! empty( $this->options['auto_scan'] ) ) {
+            // Schedule automated scans only if options available
             add_action( 'vigilante_file_integrity_scan', array( $this, 'run_scheduled_scan' ) );
             $this->schedule_scan();
         }
@@ -1970,8 +2175,8 @@ class Vigilante_File_Integrity {
         }
 
         // Store last scan time
-        update_option( 'vigilante_last_integrity_scan', time() );
-        update_option( 'vigilante_last_integrity_results', $results );
+        self::stored_update( 'vigilante_last_integrity_scan', time() );
+        self::stored_update( 'vigilante_last_integrity_results', $results );
     }
 
     /**
@@ -2946,8 +3151,8 @@ class Vigilante_File_Integrity {
      * @param array $results Scan results.
      */
     private function store_results( $results ) {
-        update_option( 'vigilante_last_integrity_scan', time() );
-        update_option( 'vigilante_last_integrity_results', $results );
+        self::stored_update( 'vigilante_last_integrity_scan', time() );
+        self::stored_update( 'vigilante_last_integrity_results', $results );
 
         // Only this scan's marker, and the notice of an unfinished scan only
         // when that marker was still this scan's (B111).
@@ -3028,7 +3233,7 @@ class Vigilante_File_Integrity {
         );
         // A scan that finishes deletes the marker, so the last one that did
         // is always older than this.
-        $text .= ' ' . ( (int) get_option( 'vigilante_last_integrity_scan', 0 ) > 0
+        $text .= ' ' . ( (int) self::stored_get( 'vigilante_last_integrity_scan', 0 ) > 0
             ? __( 'What is shown is the last scan that finished.', 'vigilante' )
             : __( 'No scan has finished on this site yet.', 'vigilante' ) );
 
@@ -8542,8 +8747,8 @@ class Vigilante_File_Integrity {
             return;
         }
 
-        $ignored = get_option( 'vigilante_ignored_files', array() );
-        $hashes  = get_option( 'vigilante_ignored_hashes', array() );
+        $ignored = self::stored_get( 'vigilante_ignored_files', array() );
+        $hashes  = self::stored_get( 'vigilante_ignored_hashes', array() );
         $ignored = is_array( $ignored ) ? $ignored : array();
         $hashes  = is_array( $hashes ) ? $hashes : array();
         $gone    = array();
@@ -8563,8 +8768,8 @@ class Vigilante_File_Integrity {
         }
 
         $ignored = array_values( array_diff( $ignored, $gone ) );
-        update_option( 'vigilante_ignored_hashes', $hashes, false );
-        update_option( 'vigilante_ignored_files', $ignored );
+        self::stored_update( 'vigilante_ignored_hashes', $hashes, false );
+        self::stored_update( 'vigilante_ignored_files', $ignored );
         $this->ignored_files  = $ignored;
         $this->ignored_hashes = $hashes;
     }
@@ -8599,7 +8804,7 @@ class Vigilante_File_Integrity {
         // request while the module is on, and an option saved without autoload
         // would cost a query on each of them (second blind review of 3.0.10).
         if ( null === $this->ignored_hashes ) {
-            $hashes               = get_option( 'vigilante_ignored_hashes', array() );
+            $hashes               = self::stored_get( 'vigilante_ignored_hashes', array() );
             $this->ignored_hashes = is_array( $hashes ) ? $hashes : array();
         }
 
@@ -9384,7 +9589,7 @@ class Vigilante_File_Integrity {
             return false;
         }
 
-        $ignored = get_option( 'vigilante_ignored_files', array() );
+        $ignored = self::stored_get( 'vigilante_ignored_files', array() );
 
         // This version of the file, so a later change shows again (B102). Written
         // also when the path was already on the list: ignoring again a finding
@@ -9398,16 +9603,16 @@ class Vigilante_File_Integrity {
             return false;
         }
 
-        $hashes               = get_option( 'vigilante_ignored_hashes', array() );
+        $hashes               = self::stored_get( 'vigilante_ignored_hashes', array() );
         $hashes               = is_array( $hashes ) ? $hashes : array();
         $hashes[ $file_path ] = $fingerprint;
-        update_option( 'vigilante_ignored_hashes', $hashes, false );
+        self::stored_update( 'vigilante_ignored_hashes', $hashes, false );
         $this->ignored_hashes = $hashes;
 
         if ( ! in_array( $file_path, $ignored, true ) ) {
             $ignored[] = $file_path;
             $this->ignored_files = $ignored;
-            update_option( 'vigilante_ignored_files', $ignored );
+            self::stored_update( 'vigilante_ignored_files', $ignored );
         }
 
         // True means accepted: the handlers answer an error only for a file
@@ -9423,19 +9628,19 @@ class Vigilante_File_Integrity {
      * @return bool
      */
     public function unignore_file( $file_path ) {
-        $ignored = get_option( 'vigilante_ignored_files', array() );
+        $ignored = self::stored_get( 'vigilante_ignored_files', array() );
         $ignored = array_values( array_diff( $ignored, array( $file_path ) ) );
 
-        $hashes = get_option( 'vigilante_ignored_hashes', array() );
+        $hashes = self::stored_get( 'vigilante_ignored_hashes', array() );
         if ( is_array( $hashes ) && isset( $hashes[ $file_path ] ) ) {
             unset( $hashes[ $file_path ] );
-            update_option( 'vigilante_ignored_hashes', $hashes, false );
+            self::stored_update( 'vigilante_ignored_hashes', $hashes, false );
             $this->ignored_hashes = $hashes;
         }
 
         $this->ignored_files = $ignored;
 
-        return update_option( 'vigilante_ignored_files', $ignored );
+        return self::stored_update( 'vigilante_ignored_files', $ignored );
     }
 
     /**
@@ -9444,7 +9649,7 @@ class Vigilante_File_Integrity {
      * @return array
      */
     public function get_ignored_files() {
-        return get_option( 'vigilante_ignored_files', array() );
+        return self::stored_get( 'vigilante_ignored_files', array() );
     }
 
     /**
@@ -9453,11 +9658,11 @@ class Vigilante_File_Integrity {
      * @return bool
      */
     public function clear_ignored_files() {
-        delete_option( 'vigilante_ignored_hashes' );
+        self::stored_delete( 'vigilante_ignored_hashes' );
         $this->ignored_files  = array();
         $this->ignored_hashes = array();
 
-        return delete_option( 'vigilante_ignored_files' );
+        return self::stored_delete( 'vigilante_ignored_files' );
     }
 
     /**
@@ -9466,7 +9671,7 @@ class Vigilante_File_Integrity {
      * @return array|false
      */
     public function get_last_scan_results() {
-        return get_option( 'vigilante_last_integrity_results', false );
+        return self::stored_get( 'vigilante_last_integrity_results', false );
     }
 
     /**
@@ -9475,7 +9680,7 @@ class Vigilante_File_Integrity {
      * @return int|false
      */
     public function get_last_scan_time() {
-        return get_option( 'vigilante_last_integrity_scan', false );
+        return self::stored_get( 'vigilante_last_integrity_scan', false );
     }
 
     /**

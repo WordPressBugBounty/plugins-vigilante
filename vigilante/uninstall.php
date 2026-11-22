@@ -73,6 +73,29 @@ function vigilante_uninstall() {
         delete_site_option( 'vigilante_config_copies_sweep' );
         delete_site_option( 'vigilante_results_sweep' );
         delete_site_option( 'vigilante_secret_prints' );
+
+        // The network configuration (3.1.0) lives on the main network,
+        // whichever network this runs from.
+        $vig_main_network = (int) get_main_network_id();
+        delete_network_option( $vig_main_network, 'vigilante_network_options' );
+        delete_network_option( $vig_main_network, 'vigilante_network_state' );
+        delete_network_option( $vig_main_network, 'vigilante_network_migration' );
+
+        // What the main site keeps for the network once it works as one
+        // (3.1.0, #78 and PLAN 4.3).
+        foreach ( array( 'vigilante_last_integrity_results', 'vigilante_last_integrity_scan', 'vigilante_ignored_files', 'vigilante_ignored_hashes', 'vigilante_plugin_status_state', 'vigilante_plugin_status_last_check', 'vigilante_ignored_closed_plugins', 'vigilante_network_tasks', 'vigilante_self_integrity_state', 'vigilante_under_attack_mode' ) as $vig_network_name ) {
+            delete_network_option( $vig_main_network, $vig_network_name );
+        }
+
+        // The rate limit blocks and the lockout counts shared by the network
+        // (3.1.0, B146): the index, and the site transients of every network.
+        delete_site_option( 'vigilante_firewall_blocks' );
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Plugin's own site transients swept by pattern at uninstall; the transients API has no LIKE.
+        $wpdb->query(
+            "DELETE FROM {$wpdb->sitemeta}
+            WHERE meta_key LIKE '\_site\_transient\_vigilante\_%'
+            OR meta_key LIKE '\_site\_transient\_timeout\_vigilante\_%'"
+        );
     }
 
     // Remove backup directory. WP_CONTENT_DIR is shared by the whole network,
@@ -131,6 +154,7 @@ function vigilante_uninstall_site() {
         'vigilante_under_attack_post_scan',
         'vigilante_plugin_status_check',
         'vigilante_capture_not_found',
+        'vigilante_network_tasks',
     );
 
     foreach ( $hooks_to_clear as $hook ) {
@@ -160,6 +184,7 @@ function vigilante_uninstall_site() {
     // Delete options
     $options_to_delete = array(
         'vigilante_options',
+        'vigilante_network_migration_lock',
         'vigilante_db_version',
         'vigilante_purge_2_11_0_done',
         'vigilante_baseline_redaction',
@@ -177,6 +202,8 @@ function vigilante_uninstall_site() {
         'vigilante_under_attack_mode',
         'vigilante_active_preset',
         'vigilante_firewall_blocks',
+        'vigilante_lockouts_moved',
+        'vigilante_network_tasks_lock',
         'vigilante_critical_files_baseline',
         'vigilante_activated_time',
         'vigilante_analyzer_last_scan',
@@ -276,6 +303,7 @@ function vigilante_uninstall_final_sweep() {
         OR option_name LIKE 'vigilante_backup_info\_%'
         OR option_name IN (
             'vigilante_options',
+            'vigilante_network_migration_lock',
             'vigilante_db_version',
             'vigilante_purge_2_11_0_done',
             'vigilante_baseline_redaction',

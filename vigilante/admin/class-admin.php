@@ -87,6 +87,14 @@ class Vigilante_Admin {
     private $tabs = array();
 
     /**
+     * Where this screen stands on a network, worked out once (3.1.0)
+     *
+     * @see Vigilante_Admin::screen_context()
+     * @var string|null
+     */
+    private $context = null;
+
+    /**
      * Writes to wp-config.php and to .htaccess that did not happen while saving in this request
      *
      * @since 3.0.6
@@ -101,6 +109,15 @@ class Vigilante_Admin {
      * @var array|null|false False until it has been worked out.
      */
     private $wpconfig_problem = false;
+
+    /**
+     * Forms of the searches of the tables of sites, printed after the tab (3.1.0)
+     *
+     * Form id => tab. See render_sites_block().
+     *
+     * @var array
+     */
+    private $search_forms = array();
 
     /**
      * Constructor
@@ -122,6 +139,25 @@ class Vigilante_Admin {
      * Setup available tabs
      */
     private function setup_tabs() {
+        // The network admin has no Dashboard and no Security Audit: those are
+        // of each site, the main site included (R1 and R5 of the 3.1.0
+        // sketches). Its first screen is Network sites.
+        if ( 'network' === $this->screen_context() ) {
+            $this->tabs = array(
+                'network-sites'  => __( 'Network sites', 'vigilante' ),
+                'firewall'       => __( 'Firewall', 'vigilante' ),
+                'headers'        => __( 'Security Headers', 'vigilante' ),
+                'login'          => __( 'Login Security', 'vigilante' ),
+                'rest-api'       => __( 'REST API', 'vigilante' ),
+                'users'          => __( 'User Security', 'vigilante' ),
+                'wp-hardening'   => __( 'WP Hardening', 'vigilante' ),
+                'file-integrity' => __( 'File Integrity', 'vigilante' ),
+                'activity-log'   => __( 'Security Audit', 'vigilante' ),
+                'tools'          => __( 'Settings & Tools', 'vigilante' ),
+            );
+            return;
+        }
+
         $this->tabs = array(
             'dashboard'      => __( 'Dashboard', 'vigilante' ),
             'firewall'       => __( 'Firewall', 'vigilante' ),
@@ -141,6 +177,15 @@ class Vigilante_Admin {
      */
     private function init_hooks() {
         add_action( 'admin_menu', array( $this, 'add_menu' ) );
+        add_action( 'network_admin_menu', array( $this, 'add_network_menu' ) );
+        // The report of the migration (R2 of the 3.1.0 sketches).
+        add_action( 'network_admin_notices', array( $this, 'show_network_dashboard_report' ) );
+        add_action( 'wp_ajax_vigilante_dismiss_migration_report', array( $this, 'dismiss_migration_report' ) );
+        add_action( 'admin_post_vigilante_dismiss_migration_report', array( $this, 'dismiss_migration_report' ) );
+        add_action( 'wp_ajax_vigilante_confirm_network_2fa', array( $this, 'ajax_confirm_network_two_factor' ) );
+        add_action( 'wp_ajax_vigilante_network_sites_table', array( $this, 'ajax_network_sites_table' ) );
+        // #11: before any handler of Vigilant runs (3.1.0).
+        add_action( 'admin_init', array( $this, 'refuse_when_hidden' ), 1 );
         add_action( 'admin_init', array( $this, 'redirect_submenu_shortcuts' ) );
         add_action( 'admin_init', array( $this, 'register_settings' ) );
         add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
@@ -291,7 +336,7 @@ class Vigilante_Admin {
         // 1.11.0: Remove stale 'enabled' key from activity_log settings
         // + Convert additional_recipients from string to array
         if ( version_compare( $db_version, '1.11.0', '<' ) ) {
-            $options = get_option( Vigilante_Settings::OPTION_NAME, array() );
+            $options = Vigilante_Settings::get_site_raw( array() );
             $changed = false;
 
             if ( isset( $options['activity_log']['enabled'] ) ) {
@@ -312,7 +357,7 @@ class Vigilante_Admin {
             }
 
             if ( $changed ) {
-                update_option( Vigilante_Settings::OPTION_NAME, $options );
+                Vigilante_Settings::put_site_raw( $options );
             }
             update_option( 'vigilante_db_version', '1.11.0' );
         }
@@ -361,7 +406,7 @@ class Vigilante_Admin {
         // 2.0.0: Move hide_server_signature and remove_fingerprinting_headers
         // from firewall section to security_headers section
         if ( version_compare( $db_version, '2.0.0', '<' ) ) {
-            $options = get_option( Vigilante_Settings::OPTION_NAME, array() );
+            $options = Vigilante_Settings::get_site_raw( array() );
             $changed = false;
 
             foreach ( array( 'hide_server_signature', 'remove_fingerprinting_headers' ) as $key ) {
@@ -375,7 +420,7 @@ class Vigilante_Admin {
             }
 
             if ( $changed ) {
-                update_option( Vigilante_Settings::OPTION_NAME, $options );
+                Vigilante_Settings::put_site_raw( $options );
             }
             update_option( 'vigilante_db_version', '2.0.0' );
         }
@@ -444,7 +489,7 @@ class Vigilante_Admin {
          * site was running on the old default, which was on.
          */
         if ( version_compare( $db_version, '2.9.8', '<' ) ) {
-            $raw     = get_option( Vigilante_Settings::OPTION_NAME, array() );
+            $raw     = Vigilante_Settings::get_site_raw( array() );
             $stored  = ( is_array( $raw ) && isset( $raw['security_headers'] ) && is_array( $raw['security_headers'] ) ) ? $raw['security_headers'] : array();
             $had_fix = array_key_exists( 'fix_mixed_content', $stored ) ? ! empty( $stored['fix_mixed_content'] ) : true;
 
@@ -455,16 +500,20 @@ class Vigilante_Admin {
              * the HTTPS switches, Server Identity) and left the screen showing
              * factory defaults while the .htaccess kept serving the old values.
              */
-            $this->settings->update_section(
-                'security_headers',
-                array_merge(
-                    $stored,
-                    array(
-                        'fix_mixed_content'         => $had_fix,
-                        'upgrade_insecure_requests' => $had_fix,
-                    )
+            //
+            // This site's own copy, like the other migrations before 3.1.0
+            // (see Vigilante_Settings::get_site_raw()). Same write as
+            // update_section() made: the section replaced, the rest as stored.
+            $raw                     = is_array( $raw ) ? $raw : array();
+            $raw['security_headers'] = array_merge(
+                $stored,
+                array(
+                    'fix_mixed_content'         => $had_fix,
+                    'upgrade_insecure_requests' => $had_fix,
                 )
             );
+            Vigilante_Settings::put_site_raw( $raw );
+            $this->settings->clear_cache();
 
             update_option( 'vigilante_db_version', '2.9.8' );
         }
@@ -479,7 +528,7 @@ class Vigilante_Admin {
          * they are swept here too. Nothing reads them, so nothing changes.
          */
         if ( version_compare( $db_version, '2.9.9', '<' ) ) {
-            $raw  = get_option( Vigilante_Settings::OPTION_NAME, array() );
+            $raw  = Vigilante_Settings::get_site_raw( array() );
             $dead = array(
                 'firewall'       => array( 'country_blocking', 'protected_file_extensions' ),
                 'file_integrity' => array( 'suspicious_patterns' ),
@@ -501,7 +550,7 @@ class Vigilante_Admin {
             }
 
             if ( $changed ) {
-                update_option( Vigilante_Settings::OPTION_NAME, $raw );
+                Vigilante_Settings::put_site_raw( $raw );
             }
 
             update_option( 'vigilante_db_version', '2.9.9' );
@@ -648,7 +697,15 @@ class Vigilante_Admin {
             // close again the sessions of whoever had already logged in with
             // the emailed code (cross review of 3.0.14). Run once, even if short.
             update_option( 'vigilante_db_version', '3.0.14' );
-            $this->migrate_close_sessions_without_app();
+
+            // On a network with Vigilant on the main site, the migration of the
+            // network configuration closes these sessions once for the whole
+            // network, with a mark per account (B144, PLAN 4.5): sessions belong
+            // to the account, and this step, run by each site, closed them once
+            // per site the account was a member of.
+            if ( ! ( is_multisite() && class_exists( 'Vigilante_Network_Config' ) && Vigilante_Network_Config::active_on_main_site() ) ) {
+                $this->migrate_close_sessions_without_app();
+            }
         }
     }
 
@@ -687,6 +744,10 @@ class Vigilante_Admin {
         $current = get_current_user_id();
         $keep    = wp_get_session_token();
         $closed  = 0;
+        // On a network without Vigilant on the main site each site still runs
+        // this step, and the mark of B144 stops an account from losing its
+        // sessions once per site (3.1.0). A single site keeps it as it was.
+        $network = is_multisite();
         $query   = new WP_User_Query(
             array(
                 'role__in'    => $roles,
@@ -700,6 +761,9 @@ class Vigilante_Admin {
 
         foreach ( $query->get_results() as $user_id ) {
             $user_id = (int) $user_id;
+            if ( $network && get_user_meta( $user_id, Vigilante_Network_Config::SESSIONS_MARK, true ) ) {
+                continue;
+            }
             if ( null === $this->totp_setup_state( get_userdata( $user_id ) ) ) {
                 continue;
             }
@@ -709,6 +773,9 @@ class Vigilante_Admin {
                 $sessions->destroy_others( $keep );
             } else {
                 $sessions->destroy_all();
+            }
+            if ( $network ) {
+                update_user_meta( $user_id, Vigilante_Network_Config::SESSIONS_MARK, time() );
             }
             $closed++;
         }
@@ -845,7 +912,7 @@ class Vigilante_Admin {
      * are removed to avoid confusion.
      */
     private function migrate_cleanup_email_fields() {
-        $options = get_option( Vigilante_Settings::OPTION_NAME, array() );
+        $options = Vigilante_Settings::get_site_raw( array() );
         $modified = false;
 
         // Remove orphaned fields from email section
@@ -881,7 +948,7 @@ class Vigilante_Admin {
         }
 
         if ( $modified ) {
-            update_option( Vigilante_Settings::OPTION_NAME, $options );
+            Vigilante_Settings::put_site_raw( $options );
             // Clear settings cache so the plugin uses clean data immediately
             $this->settings->clear_cache();
         }
@@ -894,7 +961,7 @@ class Vigilante_Admin {
      * causing multiple IPs to be stored as a single space-separated string.
      */
     private function migrate_fix_ip_lists() {
-        $options = get_option( Vigilante_Settings::OPTION_NAME, array() );
+        $options = Vigilante_Settings::get_site_raw( array() );
         $fixed   = false;
 
         foreach ( array( 'ip_whitelist', 'ip_blacklist' ) as $key ) {
@@ -918,16 +985,177 @@ class Vigilante_Admin {
         }
 
         if ( $fixed ) {
-            update_option( Vigilante_Settings::OPTION_NAME, $options );
+            Vigilante_Settings::put_site_raw( $options );
             // Clear settings cache so changes take effect immediately
             $this->settings->clear_cache();
         }
     }
 
     /**
+     * Where this screen stands on a network
+     *
+     * - 'network': the network admin of a migrated network, which edits the
+     *   network settings (R1 to R4 of the 3.1.0 sketches). An AJAX request says
+     *   it comes from there with vigilante_context=network; what it may change
+     *   is still decided by Vigilante_Settings::store() and its gates.
+     * - 'site': any site of a migrated network, the main site included. The
+     *   network settings are shown read-only and only a network administrator
+     *   changes them, from the network admin (decision 4 of the plan).
+     * - 'normal': a single site, or a network not migrated yet, as in 3.0.x.
+     *
+     * @since 3.1.0
+     *
+     * @return string
+     */
+    public function screen_context() {
+        if ( null !== $this->context ) {
+            return $this->context;
+        }
+
+        $context = 'normal';
+
+        if ( is_multisite() && Vigilante_Settings::network_config_active() ) {
+            $context = 'site';
+
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Only says which screen sent the request; every handler checks its own nonce and rights.
+            $sent = isset( $_POST['vigilante_context'] ) ? sanitize_key( wp_unslash( $_POST['vigilante_context'] ) ) : '';
+
+            if ( ( is_network_admin() || ( wp_doing_ajax() && 'network' === $sent ) ) && Vigilante_Settings::owns_shared_files() ) {
+                $context = 'network';
+            }
+        }
+
+        $this->context = $context;
+
+        return $context;
+    }
+
+    /**
+     * The address of a tab of this screen
+     *
+     * @since 3.1.0
+     *
+     * @param string $tab Tab id.
+     * @return string
+     */
+    private function tab_url( $tab ) {
+        $path = 'admin.php?page=vigilante&tab=' . $tab;
+
+        return 'network' === $this->screen_context() ? network_admin_url( $path ) : admin_url( $path );
+    }
+
+    /**
+     * Store what a screen of the admin changed, as that screen may change it
+     *
+     * Every save, reset, preset and import of the admin comes through here. On
+     * a site of a migrated network the network settings are not changed, not
+     * even by a network administrator on the main site: they are changed from
+     * the network admin (decision 4 of the 3.1.0 plan), and the write is
+     * refused and reported by Vigilante_Settings::store(). From the network
+     * admin, the per-site settings stay as stored, because each site edits its
+     * own (R3).
+     *
+     * @since 3.1.0
+     *
+     * @param array $options Whole configuration to store.
+     * @return bool Whether anything was written.
+     */
+    private function store_from_screen( $options ) {
+        $context = $this->screen_context();
+
+        if ( 'network' === $context ) {
+            $options = Vigilante_Settings::with_site_keys_of( $options, Vigilante_Settings::get_stored( array() ) );
+        }
+
+        return Vigilante_Settings::store( $options, array( 'site_screen' => 'site' === $context ) );
+    }
+
+    /**
+     * The network admin menu of a migrated network (R1 of the 3.1.0 sketches)
+     *
+     * Only on the network that owns the shared files: a secondary network
+     * reads the configuration and does not change it.
+     *
+     * @since 3.1.0
+     */
+    public function add_network_menu() {
+        if ( ! Vigilante_Settings::network_config_active() || ! Vigilante_Settings::owns_shared_files() ) {
+            return;
+        }
+
+        add_menu_page(
+            __( 'Vigilant', 'vigilante' ),
+            __( 'Vigilant', 'vigilante' ),
+            'manage_network_options',
+            'vigilante',
+            array( $this, 'render_settings_page' ),
+            'dashicons-shield',
+            999
+        );
+
+        add_submenu_page(
+            'vigilante',
+            __( 'Network sites', 'vigilante' ),
+            __( 'Network sites', 'vigilante' ),
+            'manage_network_options',
+            'vigilante',
+            array( $this, 'render_settings_page' )
+        );
+    }
+
+    /**
+     * #11: AJAX and admin-post requests of Vigilant answer as without permission
+     *
+     * With "Hide Vigilant from site administrators" on, the administrator of a
+     * site does not see the menu, and the page itself already answers with the
+     * message of WordPress because it is not registered for them (S7). This
+     * covers the handlers, except the four of the user's own authenticator
+     * app, which the profile page uses.
+     *
+     * @since 3.1.0
+     */
+    public function refuse_when_hidden() {
+        // A visitor with no session is somebody halfway through logging in
+        // (Resend code of the emailed second factor runs as nopriv AJAX): what
+        // is hidden from site administrators is not their own login (third
+        // blind round of 3.1.0, phase 5: it refused that button to everyone).
+        if ( ! is_user_logged_in() || ! Vigilante_Settings::hidden_from_current_user() ) {
+            return;
+        }
+
+        $doing_post = isset( $GLOBALS['pagenow'] ) && 'admin-post.php' === $GLOBALS['pagenow'];
+
+        if ( ! wp_doing_ajax() && ! $doing_post ) {
+            return;
+        }
+
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only the action name is read, to refuse; nothing is changed.
+        $action = isset( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : '';
+
+        if ( 0 !== strpos( $action, 'vigilante_' ) ) {
+            return;
+        }
+
+        if ( in_array( $action, array( 'vigilante_totp_get_setup', 'vigilante_totp_verify_setup', 'vigilante_totp_regenerate_backup', 'vigilante_totp_reconfigure' ), true ) ) {
+            return;
+        }
+
+        if ( wp_doing_ajax() ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ), 403 );
+        }
+
+        wp_die( esc_html__( 'Sorry, you are not allowed to access this page.', 'vigilante' ), '', array( 'response' => 403 ) );
+    }
+
+    /**
      * Add admin menu page in last position
      */
     public function add_menu() {
+        // #11: the network administrator hid Vigilant from site administrators.
+        if ( Vigilante_Settings::hidden_from_current_user() ) {
+            return;
+        }
+
         $menu_title = __( 'Vigilant', 'vigilante' );
         
         // Count pending approvals (separate concern, always red if present)
@@ -1017,6 +1245,18 @@ class Vigilante_Admin {
             'vigilante-file-integrity',
             array( $this, 'redirect_to_tab' )
         );
+
+        // On the main site of a migrated network, and for network
+        // administrators only, a way to the screen of the whole network (R5).
+        if ( 'site' === $this->screen_context() && Vigilante_Settings::owns_shared_files() && current_user_can( 'manage_network_options' ) ) {
+            add_submenu_page(
+                'vigilante',
+                __( 'Network sites', 'vigilante' ),
+                __( 'Network sites', 'vigilante' ),
+                'manage_network_options',
+                network_admin_url( 'admin.php?page=vigilante' )
+            );
+        }
     }
 
     /**
@@ -1109,8 +1349,10 @@ class Vigilante_Admin {
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Reading page slug for title only
         $page = isset( $_GET['page'] ) ? sanitize_key( $_GET['page'] ) : '';
 
-        // Only modify on Vigilante pages
-        if ( 0 !== strpos( $page, 'vigilante' ) ) {
+        // Only on Vigilant's own pages, by their slugs: a prefix also renamed
+        // the page of any other plugin whose slug starts with "vigilante",
+        // such as Vigilante Network Sync (seen in 3.1.0, phase 5).
+        if ( ! in_array( $page, array( 'vigilante', 'vigilante-activity-log', 'vigilante-file-integrity' ), true ) ) {
             return $admin_title;
         }
 
@@ -1817,11 +2059,18 @@ class Vigilante_Admin {
      * Register settings
      */
     public function register_settings() {
-        register_setting(
-            'vigilante_options',
-            Vigilante_Settings::OPTION_NAME,
-            array( $this->settings, 'validate_options' )
-        );
+        /*
+         * The sanitize callback only, on the same hook and with the same
+         * arguments register_setting() gave it, so every write of the option
+         * from the admin is validated exactly as before. Until 3.0.14 this was
+         * register_setting( 'vigilante_options', ... ), which also put the
+         * option in an options group that options.php accepts: a door to write
+         * the whole option that the plugin never used, kept closed only because
+         * no screen printed the nonce it needs (D2 of the 2.11.8 review). Every
+         * writer goes through Vigilante_Settings::store() since 3.1.0, so the
+         * group goes.
+         */
+        add_filter( 'sanitize_option_' . Vigilante_Settings::OPTION_NAME, array( $this->settings, 'validate_options' ) );
     }
 
     /**
@@ -1841,15 +2090,29 @@ class Vigilante_Admin {
      * The list is maintained by hand, so a new settings row needs an entry here
      * or it cannot be found. It had drifted to 68 of 131 rows before 2.9.7.
      *
+     * Each screen gets only what it shows (3.1.0). An entry whose tab this
+     * screen does not have is left out, so the Network sites entries only
+     * reach the network admin and the Dashboard ones never do. A row that only
+     * some screens paint says which in 'screens', the values of
+     * screen_context(); without it, the entry is offered on every screen that
+     * has its tab. 'own_login_form' marks a row that a subsite whose login
+     * screen is closed does not paint. Neither key reaches the script.
+     *
+     * One entry per row, named as the row reads on screen. Another name people
+     * may search for goes into that row's keywords, never into an entry of its
+     * own: until 3.1.0 eleven entries named rows with other words ("Password
+     * strength" for Enforce Strong Passwords) and showed a name that is nowhere
+     * on the page. Their old names stay as keywords, added as the strings they
+     * already were, so no translation is lost.
+     *
      * @return array
      */
     private function get_search_index() {
-        return array(
+        $context = $this->screen_context();
+        $index   = array(
             // Firewall - Main
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Block bad bots', 'vigilante' ), 'label_en' => 'Block bad bots', 'keywords' => _x( 'block bad bots blocking blocked deny malicious harmful bot crawler crawlers spider scraper robots', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Block malicious requests', 'vigilante' ), 'label_en' => 'Block malicious requests', 'keywords' => _x( 'block malicious requests blocking blocked deny attack attacks exploit injection sqli xss rfi lfi request traffic', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Rate limiting', 'vigilante' ), 'label_en' => 'Rate limiting', 'keywords' => _x( 'rate limiting throttle flood burst limit limits', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Brute force protection', 'vigilante' ), 'label_en' => 'Brute force protection', 'keywords' => _x( 'brute force protection bruteforce login', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'IP Whitelist', 'vigilante' ), 'label_en' => 'IP Whitelist', 'keywords' => _x( 'ip whitelist ips address addresses cidr ipv4 ipv6 allowlist allowed trusted', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'IP Blacklist', 'vigilante' ), 'label_en' => 'IP Blacklist', 'keywords' => _x( 'ip blacklist ips address addresses cidr ipv4 ipv6 blocklist denylist banned', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'User-Agents not treated as bots', 'vigilante' ), 'label_en' => 'User-Agents not treated as bots', 'keywords' => _x( 'user-agent whitelist ua useragent browser allowlist allowed trusted user', 'settings search keywords', 'vigilante' ) ),
@@ -1875,18 +2138,14 @@ class Vigilante_Admin {
             array( 'tab' => 'headers', 'tab_label' => __( 'Security Headers', 'vigilante' ), 'section' => __( 'Cross-Origin Policies', 'vigilante' ), 'anchor' => 'vigilante-section-headers-cross-origin', 'label' => __( 'Cross-Origin-Embedder-Policy (COEP)', 'vigilante' ), 'label_en' => 'Cross-Origin-Embedder-Policy (COEP)', 'keywords' => _x( 'coep cross-origin embedder policy require-corp credentialless embed embeds iframe fonts headers', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'headers', 'tab_label' => __( 'Security Headers', 'vigilante' ), 'section' => __( 'Cross-Origin Policies', 'vigilante' ), 'anchor' => 'vigilante-section-headers-cross-origin', 'label' => __( 'Cross-Origin-Resource-Policy (CORP)', 'vigilante' ), 'label_en' => 'Cross-Origin-Resource-Policy (CORP)', 'keywords' => _x( 'corp cross-origin resource policy hotlink hotlinking cdn images assets headers', 'settings search keywords', 'vigilante' ) ),
             // Login Security
-            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Custom login URL', 'vigilante' ), 'label_en' => 'Custom login URL', 'keywords' => _x( 'custom login url signin log-in access slug', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Two-Factor Authentication', 'vigilante' ), 'label_en' => 'Two-Factor Authentication', 'keywords' => _x( 'two-factor authentication 2fa mfa otp totp authenticator', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( '2FA', 'vigilante' ), 'label_en' => '2FA', 'keywords' => _x( '2fa two-factor mfa otp totp authenticator', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Failed login attempts', 'vigilante' ), 'label_en' => 'Failed login attempts', 'keywords' => _x( 'failed login attempts signin log-in access tries retries', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Lockout', 'vigilante' ), 'label_en' => 'Lockout', 'keywords' => _x( 'lockout lock ban block login', 'settings search keywords', 'vigilante' ) ),
             // REST API
             array( 'tab' => 'rest-api', 'tab_label' => __( 'REST API', 'vigilante' ), 'section' => __( 'REST API Security', 'vigilante' ), 'anchor' => 'vigilante-section-rest-api-main', 'label' => __( 'Access Mode', 'vigilante' ), 'label_en' => 'Access Mode', 'keywords' => _x( 'access mode rest api', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'rest-api', 'tab_label' => __( 'REST API', 'vigilante' ), 'section' => __( 'REST API Security', 'vigilante' ), 'anchor' => 'vigilante-section-rest-api-main', 'label' => __( 'Block User Enumeration', 'vigilante' ), 'label_en' => 'Block User Enumeration', 'keywords' => _x( 'block user enumeration blocking blocked deny users account author slug', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'rest-api', 'tab_label' => __( 'REST API', 'vigilante' ), 'section' => __( 'REST API Security', 'vigilante' ), 'anchor' => 'vigilante-section-rest-api-main', 'label' => __( 'Disable JSONP', 'vigilante' ), 'label_en' => 'Disable JSONP', 'keywords' => _x( 'disable jsonp', 'settings search keywords', 'vigilante' ) ),
             // User Security
-            array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Username & password protection', 'vigilante' ), 'anchor' => 'vigilante-section-users-password', 'label' => __( 'Username protection', 'vigilante' ), 'label_en' => 'Username protection', 'keywords' => _x( 'username protection admin', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Username & password protection', 'vigilante' ), 'anchor' => 'vigilante-section-users-password', 'label' => __( 'Password strength', 'vigilante' ), 'label_en' => 'Password strength', 'keywords' => _x( 'password strength passwords credentials', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Admin monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-users-admin-monitoring', 'label' => __( 'Admin monitoring', 'vigilante' ), 'label_en' => 'Admin monitoring', 'keywords' => _x( 'admin monitoring administrator administrators', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Registration approval', 'vigilante' ), 'anchor' => 'vigilante-section-users-registration', 'label' => __( 'Registration approval', 'vigilante' ), 'label_en' => 'Registration approval', 'keywords' => _x( 'registration approval signup register approve moderate', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Session limits', 'vigilante' ), 'anchor' => 'vigilante-section-users-sessions', 'label' => __( 'Session limits', 'vigilante' ), 'label_en' => 'Session limits', 'keywords' => _x( 'session limits sessions concurrent', 'settings search keywords', 'vigilante' ) ),
@@ -1895,19 +2154,15 @@ class Vigilante_Admin {
             // WP Hardening
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Database Hardening', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-database', 'label' => __( 'Database Hardening', 'vigilante' ), 'label_en' => 'Database Hardening', 'keywords' => _x( 'database hardening db mysql tables', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Database Hardening', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-database', 'label' => __( 'Database prefix', 'vigilante' ), 'label_en' => 'Database prefix', 'keywords' => _x( 'database prefix db mysql tables table', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-wpconfig', 'label' => __( 'Disable file editing', 'vigilante' ), 'label_en' => 'Disable file editing', 'keywords' => _x( 'disable file editing files editor edit', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-wpconfig', 'label' => __( 'Disable plugin/theme installation', 'vigilante' ), 'label_en' => 'Disable plugin/theme installation', 'keywords' => _x( 'disable plugin theme installation install', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-wpconfig', 'label' => __( 'Force SSL admin', 'vigilante' ), 'label_en' => 'Force SSL admin', 'keywords' => _x( 'force ssl admin bruteforce administrator administrators tls https', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-wpconfig', 'label' => __( 'Force SSL Admin', 'vigilante' ), 'label_en' => 'Force SSL Admin', 'keywords' => _x( 'force ssl admin bruteforce administrator administrators tls https', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'field-disable-wp-cron', 'label' => __( 'Disable WP Cron', 'vigilante' ), 'label_en' => 'Disable WP Cron', 'keywords' => _x( 'disable wp cron scheduled tasks wp-cron', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Comment Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-comments', 'label' => __( 'Comment Security', 'vigilante' ), 'label_en' => 'Comment Security', 'keywords' => _x( 'comment security comments spam honeypot url', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Header Cleanup', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-headers', 'label' => __( 'Header Cleanup', 'vigilante' ), 'label_en' => 'Header Cleanup', 'keywords' => _x( 'header cleanup headers http meta generator rsd wlwmanifest', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Header Cleanup', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-headers', 'label' => __( 'Remove WordPress version', 'vigilante' ), 'label_en' => 'Remove WordPress version', 'keywords' => _x( 'remove wordpress version generator meta', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Header Cleanup', 'vigilante' ), 'anchor' => 'field-remove-wp-version-assets', 'label' => __( 'Remove version from assets', 'vigilante' ), 'label_en' => 'Remove version from assets', 'keywords' => _x( 'remove version from assets', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Header Cleanup', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-xmlrpc', 'label' => __( 'Disable XML-RPC', 'vigilante' ), 'label_en' => 'Disable XML-RPC', 'keywords' => _x( 'disable xml-rpc xmlrpc rpc remote jetpack app pingback trackback', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'RSS Feed Settings', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-rss', 'label' => __( 'RSS Feed Settings', 'vigilante' ), 'label_en' => 'RSS Feed Settings', 'keywords' => _x( 'rss feed settings feeds atom', 'settings search keywords', 'vigilante' ) ),
             // File Integrity
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'File Integrity Monitoring', 'vigilante' ), 'label_en' => 'File Integrity Monitoring', 'keywords' => _x( 'file integrity monitoring files checksum checksums tamper', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Scan schedule', 'vigilante' ), 'label_en' => 'Scan schedule', 'keywords' => _x( 'scan schedule scans scanning check cron', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Instant alert', 'vigilante' ), 'label_en' => 'Instant alert', 'keywords' => _x( 'instant alert alerts notification warning email', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'Vigilant self-protection', 'vigilante' ), 'anchor' => 'vigilante-section-fi-self', 'label' => __( 'Vigilant self-protection', 'vigilante' ), 'label_en' => 'Vigilant self-protection', 'keywords' => _x( 'self protection selfprotection self-check autoproteccion manifest sha256 checksums tampering tampered repair reinstall own files guardian integrity of the plugin', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'Ignored Files', 'vigilante' ), 'anchor' => 'vigilante-section-fi-ignored', 'label' => __( 'Ignored Files', 'vigilante' ), 'label_en' => 'Ignored Files', 'keywords' => _x( 'ignored files file exclude', 'settings search keywords', 'vigilante' ) ),
@@ -1922,11 +2177,11 @@ class Vigilante_Admin {
             array( 'tab' => 'activity-log', 'tab_label' => __( 'Security Audit', 'vigilante' ), 'section' => __( 'Recent Activity', 'vigilante' ), 'anchor' => 'vigilante-section-audit-recent', 'label' => __( 'Recent Activity', 'vigilante' ), 'label_en' => 'Recent Activity', 'keywords' => _x( 'recent activity log', 'settings search keywords', 'vigilante' ) ),
             // Settings & Tools
             array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Notification settings', 'vigilante' ), 'anchor' => 'vigilante-section-tools-notifications', 'label' => __( 'Notification settings', 'vigilante' ), 'label_en' => 'Notification settings', 'keywords' => _x( 'notification settings email', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Notification settings', 'vigilante' ), 'anchor' => 'vigilante-section-tools-notifications', 'label' => __( 'Additional Recipients', 'vigilante' ), 'label_en' => 'Additional Recipients', 'keywords' => _x( 'additional recipients email recipient', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Notification settings', 'vigilante' ), 'anchor' => 'vigilante-section-tools-notifications', 'label' => __( 'Additional Recipients', 'vigilante' ), 'label_en' => 'Additional Recipients', 'keywords' => _x( 'additional recipients email recipient', 'settings search keywords', 'vigilante' ), 'screens' => array( 'normal', 'site' ) ),
             array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Tools', 'vigilante' ), 'anchor' => 'vigilante-section-tools-main', 'label' => __( 'Export Settings', 'vigilante' ), 'label_en' => 'Export Settings', 'keywords' => _x( 'export settings json', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Tools', 'vigilante' ), 'anchor' => 'vigilante-section-tools-main', 'label' => __( 'Import Settings', 'vigilante' ), 'label_en' => 'Import Settings', 'keywords' => _x( 'import settings json', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Tools', 'vigilante' ), 'anchor' => 'vigilante-section-tools-main', 'label' => __( 'Reset to Defaults', 'vigilante' ), 'label_en' => 'Reset to Defaults', 'keywords' => _x( 'reset to defaults', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Tools', 'vigilante' ), 'anchor' => 'vigilante-section-tools-main', 'label' => __( 'Create Backup', 'vigilante' ), 'label_en' => 'Create Backup', 'keywords' => _x( 'create backup', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Tools', 'vigilante' ), 'anchor' => 'vigilante-section-tools-main', 'label' => __( 'Download Config Backup', 'vigilante' ), 'label_en' => 'Download Config Backup', 'keywords' => _x( 'create backup', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Create Backup', 'vigilante' ) ),
             array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Tools', 'vigilante' ), 'anchor' => 'vigilante-section-tools-main', 'label' => __( 'Database Backup', 'vigilante' ), 'label_en' => 'Database Backup', 'keywords' => _x( 'database backup db mysql tables', 'settings search keywords', 'vigilante' ) ),
             // Entradas anadidas en la 2.9.7 tras comprobar que el indice cubria 68 de
             // las 131 filas de ajustes: buscar XML-RPC, por ejemplo, no devolvia nada.
@@ -1934,24 +2189,24 @@ class Vigilante_Admin {
             // que anadirla tambien aqui.
             array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Notification settings', 'vigilante' ), 'anchor' => 'vigilante-section-tools-notifications', 'label' => __( 'WordPress Admin Email', 'vigilante' ), 'label_en' => 'WordPress Admin Email', 'keywords' => _x( 'wordpress admin email administrator administrators mail notification notify', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Notification settings', 'vigilante' ), 'anchor' => 'vigilante-section-tools-notifications', 'label' => __( 'Plugin Deactivation', 'vigilante' ), 'label_en' => 'Plugin Deactivation', 'keywords' => _x( 'plugin deactivation', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Block Bad Query Strings', 'vigilante' ), 'label_en' => 'Block Bad Query Strings', 'keywords' => _x( 'block bad query strings blocking blocked deny malicious harmful', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'SQL Injection Protection', 'vigilante' ), 'label_en' => 'SQL Injection Protection', 'keywords' => _x( 'sql injection protection', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'XSS Protection', 'vigilante' ), 'label_en' => 'XSS Protection', 'keywords' => _x( 'xss protection', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'File Inclusion Protection', 'vigilante' ), 'label_en' => 'File Inclusion Protection', 'keywords' => _x( 'file inclusion protection files', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Directory Traversal Protection', 'vigilante' ), 'label_en' => 'Directory Traversal Protection', 'keywords' => _x( 'directory traversal protection folder folders', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Block Bad Query Strings', 'vigilante' ), 'label_en' => 'Block Bad Query Strings', 'keywords' => _x( 'block bad query strings blocking blocked deny malicious harmful', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Block malicious requests', 'vigilante' ) ),
+            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'SQL Injection Protection', 'vigilante' ), 'label_en' => 'SQL Injection Protection', 'keywords' => _x( 'sql injection protection', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Block malicious requests', 'vigilante' ) ),
+            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'XSS Protection', 'vigilante' ), 'label_en' => 'XSS Protection', 'keywords' => _x( 'xss protection', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Block malicious requests', 'vigilante' ) ),
+            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'File Inclusion Protection', 'vigilante' ), 'label_en' => 'File Inclusion Protection', 'keywords' => _x( 'file inclusion protection files', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Block malicious requests', 'vigilante' ) ),
+            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Directory Traversal Protection', 'vigilante' ), 'label_en' => 'Directory Traversal Protection', 'keywords' => _x( 'directory traversal protection folder folders', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Block malicious requests', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Enable Rate Limiting', 'vigilante' ), 'label_en' => 'Enable Rate Limiting', 'keywords' => _x( 'enable rate limiting throttle flood burst limit limits', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Requests per Minute', 'vigilante' ), 'label_en' => 'Requests per Minute', 'keywords' => _x( 'requests per minute request traffic', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Block Duration (seconds)', 'vigilante' ), 'label_en' => 'Block Duration (seconds)', 'keywords' => _x( 'block duration seconds blocking blocked deny', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Progressive Blocking', 'vigilante' ), 'label_en' => 'Progressive Blocking', 'keywords' => _x( 'progressive blocking', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Maximum Block Duration', 'vigilante' ), 'label_en' => 'Maximum Block Duration', 'keywords' => _x( 'maximum block duration blocking blocked deny', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Visitor IP detection', 'vigilante' ), 'label_en' => 'Visitor IP detection', 'keywords' => _x( 'visitor ip detection ips address addresses cidr ipv4 ipv6', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Max Login Attempts', 'vigilante' ), 'label_en' => 'Max Login Attempts', 'keywords' => _x( 'max login attempts signin log-in access tries retries', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Max Login Attempts', 'vigilante' ), 'label_en' => 'Max Login Attempts', 'keywords' => _x( 'max login attempts signin log-in access tries retries', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Failed login attempts', 'vigilante' ) . ' ' . _x( 'failed login attempts signin log-in access tries retries', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Brute force protection', 'vigilante' ) . ' ' . _x( 'brute force protection bruteforce login', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Lockout Duration', 'vigilante' ), 'label_en' => 'Lockout Duration', 'keywords' => _x( 'lockout duration lock ban block', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Progressive Lockout', 'vigilante' ), 'label_en' => 'Progressive Lockout', 'keywords' => _x( 'progressive lockout lock ban block', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Hide Login Errors', 'vigilante' ), 'label_en' => 'Hide Login Errors', 'keywords' => _x( 'hide login errors signin log-in access error debug log', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Disable Application Passwords', 'vigilante' ), 'label_en' => 'Disable Application Passwords', 'keywords' => _x( 'disable application passwords password credentials', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Login URL Slug', 'vigilante' ), 'label_en' => 'Login URL Slug', 'keywords' => _x( 'login url slug signin log-in access path', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Notify users', 'vigilante' ), 'label_en' => 'Notify users', 'keywords' => _x( 'notify users notification alert email user accounts', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Login URL Slug', 'vigilante' ), 'label_en' => 'Login URL Slug', 'keywords' => _x( 'login url slug signin log-in access path', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Custom login URL', 'vigilante' ) . ' ' . _x( 'custom login url signin log-in access slug', 'settings search keywords', 'vigilante' ), 'screens' => array( 'normal', 'site' ) ),
+            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Notify users', 'vigilante' ), 'label_en' => 'Notify users', 'keywords' => _x( 'notify users notification alert email user accounts', 'settings search keywords', 'vigilante' ), 'screens' => array( 'normal', 'site' ), 'own_login_form' => true ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Notify on Lockout', 'vigilante' ), 'label_en' => 'Notify on Lockout', 'keywords' => _x( 'notify on lockout notification alert email lock ban block', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Notify on Admin Login', 'vigilante' ), 'label_en' => 'Notify on Admin Login', 'keywords' => _x( 'notify on admin login notification alert email administrator administrators signin log-in access', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection Status', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Current settings', 'vigilante' ), 'label_en' => 'Current settings', 'keywords' => _x( 'current settings', 'settings search keywords', 'vigilante' ) ),
@@ -1963,7 +2218,7 @@ class Vigilante_Admin {
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection Status', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Remember device', 'vigilante' ), 'label_en' => 'Remember device', 'keywords' => _x( 'remember device', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection Status', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Grace period', 'vigilante' ), 'label_en' => 'Grace period', 'keywords' => _x( 'grace period', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection Status', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Email sender name', 'vigilante' ), 'label_en' => 'Email sender name', 'keywords' => _x( 'email sender name mail notification notify names', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection Status', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Reset user TOTP', 'vigilante' ), 'label_en' => 'Reset user TOTP', 'keywords' => _x( 'reset user totp users account 2fa authenticator app', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection Status', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Reset user TOTP', 'vigilante' ), 'label_en' => 'Reset user TOTP', 'keywords' => _x( 'reset user totp users account 2fa authenticator app', 'settings search keywords', 'vigilante' ), 'screens' => array( 'normal', 'network' ) ),
             array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection Status', 'vigilante' ), 'anchor' => 'vigilante-section-login-main', 'label' => __( 'Notify on enable', 'vigilante' ), 'label_en' => 'Notify on enable', 'keywords' => _x( 'notify on enable notification alert email', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'headers', 'tab_label' => __( 'Security Headers', 'vigilante' ), 'section' => __( 'Security Headers', 'vigilante' ), 'anchor' => 'vigilante-section-headers-main', 'label' => __( 'Enable CSP', 'vigilante' ), 'label_en' => 'Enable CSP', 'keywords' => _x( 'enable csp content security policy', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'headers', 'tab_label' => __( 'Security Headers', 'vigilante' ), 'section' => __( 'Security Headers', 'vigilante' ), 'anchor' => 'vigilante-section-headers-main', 'label' => __( 'Report Only Mode', 'vigilante' ), 'label_en' => 'Report Only Mode', 'keywords' => _x( 'report only mode', 'settings search keywords', 'vigilante' ) ),
@@ -1974,8 +2229,8 @@ class Vigilante_Admin {
             array( 'tab' => 'headers', 'tab_label' => __( 'Security Headers', 'vigilante' ), 'section' => __( 'Security Headers', 'vigilante' ), 'anchor' => 'vigilante-section-headers-main', 'label' => __( 'Enable HSTS', 'vigilante' ), 'label_en' => 'Enable HSTS', 'keywords' => _x( 'enable hsts strict transport security', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'headers', 'tab_label' => __( 'Security Headers', 'vigilante' ), 'section' => __( 'Security Headers', 'vigilante' ), 'anchor' => 'vigilante-section-headers-main', 'label' => __( 'Max Age', 'vigilante' ), 'label_en' => 'Max Age', 'keywords' => _x( 'max age', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'headers', 'tab_label' => __( 'Security Headers', 'vigilante' ), 'section' => __( 'Security Headers', 'vigilante' ), 'anchor' => 'vigilante-section-headers-main', 'label' => __( 'Include Subdomains', 'vigilante' ), 'label_en' => 'Include Subdomains', 'keywords' => _x( 'include subdomains', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Username & password protection', 'vigilante' ), 'anchor' => 'vigilante-section-users-password', 'label' => __( 'Block Insecure Usernames', 'vigilante' ), 'label_en' => 'Block Insecure Usernames', 'keywords' => _x( 'block insecure usernames blocking blocked deny weak unsafe', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Username & password protection', 'vigilante' ), 'anchor' => 'vigilante-section-users-password', 'label' => __( 'Enforce Strong Passwords', 'vigilante' ), 'label_en' => 'Enforce Strong Passwords', 'keywords' => _x( 'enforce strong passwords complexity password credentials', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Username & password protection', 'vigilante' ), 'anchor' => 'vigilante-section-users-password', 'label' => __( 'Block Insecure Usernames', 'vigilante' ), 'label_en' => 'Block Insecure Usernames', 'keywords' => _x( 'block insecure usernames blocking blocked deny weak unsafe', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Username protection', 'vigilante' ) . ' ' . _x( 'username protection admin', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Username & password protection', 'vigilante' ), 'anchor' => 'vigilante-section-users-password', 'label' => __( 'Enforce Strong Passwords', 'vigilante' ), 'label_en' => 'Enforce Strong Passwords', 'keywords' => _x( 'enforce strong passwords complexity password credentials', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Password strength', 'vigilante' ) . ' ' . _x( 'password strength passwords credentials', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Username & password protection', 'vigilante' ), 'anchor' => 'vigilante-section-users-password', 'label' => __( 'Minimum Password Length', 'vigilante' ), 'label_en' => 'Minimum Password Length', 'keywords' => _x( 'minimum password length passwords credentials characters', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Username & password protection', 'vigilante' ), 'anchor' => 'vigilante-section-users-password', 'label' => __( 'Password Requirements', 'vigilante' ), 'label_en' => 'Password Requirements', 'keywords' => _x( 'password requirements passwords credentials', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Username & password protection', 'vigilante' ), 'anchor' => 'vigilante-section-users-password', 'label' => __( 'Apply Password Rules To', 'vigilante' ), 'label_en' => 'Apply Password Rules To', 'keywords' => _x( 'apply password rules to passwords credentials', 'settings search keywords', 'vigilante' ) ),
@@ -2005,8 +2260,8 @@ class Vigilante_Admin {
             array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Email verification', 'vigilante' ), 'anchor' => 'vigilante-section-users-email-verify', 'label' => __( 'Auto-delete Unverified', 'vigilante' ), 'label_en' => 'Auto-delete Unverified', 'keywords' => _x( 'auto-delete unverified', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Database Hardening', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-database', 'label' => __( 'Current prefix', 'vigilante' ), 'label_en' => 'Current prefix', 'keywords' => _x( 'current prefix database db table tables mysql', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Database Hardening', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-database', 'label' => __( 'New prefix', 'vigilante' ), 'label_en' => 'New prefix', 'keywords' => _x( 'new prefix database db table tables mysql', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-wpconfig', 'label' => __( 'Disable File Editor', 'vigilante' ), 'label_en' => 'Disable File Editor', 'keywords' => _x( 'disable file editor files edit editing', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-wpconfig', 'label' => __( 'Disable File Modifications', 'vigilante' ), 'label_en' => 'Disable File Modifications', 'keywords' => _x( 'disable file modifications files modify install update', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-wpconfig', 'label' => __( 'Disable File Editor', 'vigilante' ), 'label_en' => 'Disable File Editor', 'keywords' => _x( 'disable file editor files edit editing', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Disable file editing', 'vigilante' ) . ' ' . _x( 'disable file editing files editor edit', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-wpconfig', 'label' => __( 'Disable File Modifications', 'vigilante' ), 'label_en' => 'Disable File Modifications', 'keywords' => _x( 'disable file modifications files modify install update', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Disable plugin/theme installation', 'vigilante' ) . ' ' . _x( 'disable plugin theme installation install', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'wp-config.php Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-wpconfig', 'label' => __( 'Hide PHP errors from visitors', 'vigilante' ), 'label_en' => 'Hide PHP errors from visitors', 'keywords' => _x( 'hide php errors from visitors error debug log', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'XML-RPC', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-xmlrpc', 'label' => __( 'XML-RPC access', 'vigilante' ), 'label_en' => 'XML-RPC access', 'keywords' => _x( 'xml-rpc access xmlrpc rpc remote jetpack app', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Comment Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-comments', 'label' => __( 'Disable Pingbacks', 'vigilante' ), 'label_en' => 'Disable Pingbacks', 'keywords' => _x( 'disable pingbacks pingback ping', 'settings search keywords', 'vigilante' ) ),
@@ -2014,7 +2269,7 @@ class Vigilante_Admin {
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Comment Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-comments', 'label' => __( 'Require Moderation', 'vigilante' ), 'label_en' => 'Require Moderation', 'keywords' => _x( 'require moderation moderate approve', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Comment Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-comments', 'label' => __( 'Close Old Comments', 'vigilante' ), 'label_en' => 'Close Old Comments', 'keywords' => _x( 'close old comments comment discussion', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Comment Security', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-comments', 'label' => __( 'Honeypot Protection', 'vigilante' ), 'label_en' => 'Honeypot Protection', 'keywords' => _x( 'honeypot protection spam bots trap', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Header Cleanup', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-headers', 'label' => __( 'Remove Generator', 'vigilante' ), 'label_en' => 'Remove Generator', 'keywords' => _x( 'remove generator version meta', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Header Cleanup', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-headers', 'label' => __( 'Remove Generator', 'vigilante' ), 'label_en' => 'Remove Generator', 'keywords' => _x( 'remove generator version meta', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Remove WordPress version', 'vigilante' ) . ' ' . _x( 'remove wordpress version generator meta', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Header Cleanup', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-headers', 'label' => __( 'Remove RSD Link', 'vigilante' ), 'label_en' => 'Remove RSD Link', 'keywords' => _x( 'remove rsd link discovery', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Header Cleanup', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-headers', 'label' => __( 'Remove WLW Manifest', 'vigilante' ), 'label_en' => 'Remove WLW Manifest', 'keywords' => _x( 'remove wlw manifest wlwmanifest', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'wp-hardening', 'tab_label' => __( 'WP Hardening', 'vigilante' ), 'section' => __( 'Header Cleanup', 'vigilante' ), 'anchor' => 'vigilante-section-hardening-headers', 'label' => __( 'Remove Shortlink', 'vigilante' ), 'label_en' => 'Remove Shortlink', 'keywords' => _x( 'remove shortlink link', 'settings search keywords', 'vigilante' ) ),
@@ -2027,13 +2282,59 @@ class Vigilante_Admin {
             array( 'tab' => 'activity-log', 'tab_label' => __( 'Security Audit', 'vigilante' ), 'section' => __( 'Audit Alerts', 'vigilante' ), 'anchor' => 'vigilante-section-audit-alerts', 'label' => __( 'Thresholds per category', 'vigilante' ), 'label_en' => 'Thresholds per category', 'keywords' => _x( 'thresholds per category threshold limit', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'activity-log', 'tab_label' => __( 'Security Audit', 'vigilante' ), 'section' => __( 'Audit Alerts', 'vigilante' ), 'anchor' => 'vigilante-section-audit-alerts', 'label' => __( 'Recipients', 'vigilante' ), 'label_en' => 'Recipients', 'keywords' => _x( 'recipients email recipient', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Automatic Scans', 'vigilante' ), 'label_en' => 'Automatic Scans', 'keywords' => _x( 'automatic scans scan scanning', 'settings search keywords', 'vigilante' ) ),
-            array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Scan Frequency', 'vigilante' ), 'label_en' => 'Scan Frequency', 'keywords' => _x( 'scan frequency scans scanning check', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Scan Frequency', 'vigilante' ), 'label_en' => 'Scan Frequency', 'keywords' => _x( 'scan frequency scans scanning check', 'settings search keywords', 'vigilante' ) . ' ' . __( 'Scan schedule', 'vigilante' ) . ' ' . _x( 'scan schedule scans scanning check cron', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Email Notifications', 'vigilante' ), 'label_en' => 'Email Notifications', 'keywords' => _x( 'email notifications mail notification notify', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Test email', 'vigilante' ), 'label_en' => 'Test email', 'keywords' => _x( 'test email mail notification notify', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Scan Scope', 'vigilante' ), 'label_en' => 'Scan Scope', 'keywords' => _x( 'scan scope scans scanning check', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Excluded Paths', 'vigilante' ), 'label_en' => 'Excluded Paths', 'keywords' => _x( 'excluded paths exclude exclusions ignore ignored path folder folders', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'file-integrity', 'tab_label' => __( 'File Integrity', 'vigilante' ), 'section' => __( 'File Integrity Monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-fi-monitoring', 'label' => __( 'Excluded Extensions', 'vigilante' ), 'label_en' => 'Excluded Extensions', 'keywords' => _x( 'excluded extensions exclude exclusions ignore ignored extension filetype', 'settings search keywords', 'vigilante' ) ),
+            // Entradas de la 3.1.0 (19 nov 2026), medidas contra lo que pinta cada pantalla con
+            // recursos/3.1.0/buscador/medir-buscador.sh. Las dos primeras faltaban desde antes:
+            // el arnés de la 2.9.9 no lee una fila con <label> dentro ni una cadena entre comillas dobles.
+            array( 'tab' => 'firewall', 'tab_label' => __( 'Firewall', 'vigilante' ), 'section' => __( 'Firewall Protection', 'vigilante' ), 'anchor' => 'vigilante-section-firewall-main', 'label' => __( 'Trusted proxy IPs', 'vigilante' ), 'label_en' => 'Trusted proxy IPs', 'keywords' => _x( 'trusted proxy proxies reverse load balancer cdn cloudflare x-forwarded-for forwarded real client ip ips header', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'activity-log', 'tab_label' => __( 'Security Audit', 'vigilante' ), 'section' => __( 'Audit Alerts', 'vigilante' ), 'anchor' => 'vigilante-section-audit-alerts', 'label' => __( "Don't repeat alerts", 'vigilante' ), 'label_en' => 'Don\'t repeat alerts', 'keywords' => _x( 'repeat repeated duplicate alerts alert cooldown wait once email emails notification', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Two-Factor Authentication (2FA)', 'vigilante' ), 'anchor' => 'vigilante-section-login-2fa', 'label' => __( 'Accounts without the app', 'vigilante' ), 'label_en' => 'Accounts without the app', 'keywords' => _x( 'accounts without app pending setup set up totp authenticator 2fa two-factor users not configured', 'settings search keywords', 'vigilante' ), 'screens' => array( 'normal', 'network' ) ),
+            array( 'tab' => 'login', 'tab_label' => __( 'Login Security', 'vigilante' ), 'section' => __( 'Login Protection', 'vigilante' ), 'anchor' => 'vigilante-subsite-login', 'label' => __( 'Subsite login', 'vigilante' ), 'label_en' => 'Subsite login', 'keywords' => _x( 'subsite subsites login closed open status wp-login 404 main site network sign in', 'settings search keywords', 'vigilante' ), 'screens' => array( 'network' ) ),
+            array( 'tab' => 'tools', 'tab_label' => __( 'Settings & Tools', 'vigilante' ), 'section' => __( 'Site administrators', 'vigilante' ), 'anchor' => 'vigilante-section-tools-network', 'label' => __( 'Hide Vigilant', 'vigilante' ), 'label_en' => 'Hide Vigilant', 'keywords' => _x( 'hide vigilant site administrators subsite admins menu hidden invisible network', 'settings search keywords', 'vigilante' ), 'screens' => array( 'network' ) ),
+            // Dashboard of a single site or of a network not migrated yet. On a migrated network
+            // the presets and Under Attack are in Network sites, and the modules show read-only.
+            array( 'tab' => 'dashboard', 'tab_label' => __( 'Dashboard', 'vigilante' ), 'section' => __( 'Security Modules', 'vigilante' ), 'anchor' => 'vigilante-section-dashboard-modules', 'label' => __( 'Security Modules', 'vigilante' ), 'label_en' => 'Security Modules', 'keywords' => _x( 'security modules module switch switches toggle enable disable turn on off', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'dashboard', 'tab_label' => __( 'Dashboard', 'vigilante' ), 'section' => __( 'Quick Configuration Presets', 'vigilante' ), 'anchor' => 'vigilante-section-presets', 'label' => __( 'Quick Configuration Presets', 'vigilante' ), 'label_en' => 'Quick Configuration Presets', 'keywords' => _x( 'presets preset standard maximum security recommended quick setup', 'settings search keywords', 'vigilante' ), 'screens' => array( 'normal' ) ),
+            array( 'tab' => 'dashboard', 'tab_label' => __( 'Dashboard', 'vigilante' ), 'section' => __( 'Quick Configuration Presets', 'vigilante' ), 'anchor' => 'vigilante-section-dashboard-under-attack', 'label' => __( 'Under Attack', 'vigilante' ), 'label_en' => 'Under Attack', 'keywords' => _x( 'under attack mode emergency challenge ddos flood lockdown', 'settings search keywords', 'vigilante' ), 'screens' => array( 'normal' ) ),
+            // Network sites, only in the network admin of a migrated network (its tab exists nowhere else).
+            array( 'tab' => 'network-sites', 'tab_label' => __( 'Network sites', 'vigilante' ), 'section' => __( 'Vigilant configuration', 'vigilante' ), 'anchor' => 'vigilante-section-network-configuration', 'label' => __( 'Vigilant configuration', 'vigilante' ), 'label_en' => 'Vigilant configuration', 'keywords' => _x( 'configuration level percent percentage score settings switched on', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'network-sites', 'tab_label' => __( 'Network sites', 'vigilante' ), 'section' => __( 'Security Modules', 'vigilante' ), 'anchor' => 'vigilante-section-network-modules', 'label' => __( 'Security Modules', 'vigilante' ), 'label_en' => 'Security Modules', 'keywords' => _x( 'security modules module switch switches toggle enable disable turn on off', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'network-sites', 'tab_label' => __( 'Network sites', 'vigilante' ), 'section' => __( 'Quick Configuration Presets', 'vigilante' ), 'anchor' => 'vigilante-section-presets', 'label' => __( 'Quick Configuration Presets', 'vigilante' ), 'label_en' => 'Quick Configuration Presets', 'keywords' => _x( 'presets preset standard maximum security recommended quick setup', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'network-sites', 'tab_label' => __( 'Network sites', 'vigilante' ), 'section' => __( 'Quick Configuration Presets', 'vigilante' ), 'anchor' => 'vigilante-section-dashboard-under-attack', 'label' => __( 'Under Attack', 'vigilante' ), 'label_en' => 'Under Attack', 'keywords' => _x( 'under attack mode emergency challenge ddos flood lockdown', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'network-sites', 'tab_label' => __( 'Network sites', 'vigilante' ), 'section' => __( 'Automatic weekly scan', 'vigilante' ), 'anchor' => 'vigilante-section-network-weekly', 'label' => __( 'Automatic weekly scan', 'vigilante' ), 'label_en' => 'Automatic weekly scan', 'keywords' => _x( 'automatic weekly scan security check analyzer schedule report email', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'network-sites', 'tab_label' => __( 'Network sites', 'vigilante' ), 'section' => __( 'Sites of the network', 'vigilante' ), 'anchor' => 'vigilante-section-network-sites', 'label' => __( 'Sites of the network', 'vigilante' ), 'label_en' => 'Sites of the network', 'keywords' => _x( 'sites subsites network table list security check score grade search', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'network-sites', 'tab_label' => __( 'Network sites', 'vigilante' ), 'section' => __( 'Blocked IPs', 'vigilante' ), 'anchor' => 'vigilante-section-network-blocks', 'label' => __( 'Blocked IPs', 'vigilante' ), 'label_en' => 'Blocked IPs', 'keywords' => _x( 'blocked ips ip blocks lockouts locked banned addresses', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'network-sites', 'tab_label' => __( 'Network sites', 'vigilante' ), 'section' => __( 'File Integrity', 'vigilante' ), 'anchor' => 'vigilante-section-network-integrity', 'label' => __( 'File Integrity', 'vigilante' ), 'label_en' => 'File Integrity', 'keywords' => _x( 'file integrity scan changed modified files core plugins themes', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'network-sites', 'tab_label' => __( 'Network sites', 'vigilante' ), 'section' => __( 'Scheduled tasks', 'vigilante' ), 'anchor' => 'vigilante-section-network-tasks', 'label' => __( 'Scheduled tasks', 'vigilante' ), 'label_en' => 'Scheduled tasks', 'keywords' => _x( 'scheduled tasks task cron wp-cron server cron jobs', 'settings search keywords', 'vigilante' ) ),
         );
+
+        $closed  = null;
+        $offered = array();
+        foreach ( $index as $entry ) {
+            if ( ! isset( $this->tabs[ $entry['tab'] ] ) ) {
+                continue;
+            }
+            if ( isset( $entry['screens'] ) && ! in_array( $context, $entry['screens'], true ) ) {
+                continue;
+            }
+            if ( ! empty( $entry['own_login_form'] ) ) {
+                if ( null === $closed ) {
+                    $closed = 'network' !== $context && is_multisite() && Vigilante_Login_Security::subsite_login_closed();
+                }
+                if ( $closed ) {
+                    continue;
+                }
+            }
+            unset( $entry['screens'], $entry['own_login_form'] );
+            $offered[] = $entry;
+        }
+
+        return $offered;
     }
 
     /**
@@ -2042,8 +2343,9 @@ class Vigilante_Admin {
      * @param string $hook Current admin page.
      */
     public function enqueue_assets( $hook ) {
-        // toplevel_page_vigilante for top-level menu page
-        if ( 'toplevel_page_vigilante' !== $hook ) {
+        // toplevel_page_vigilante for top-level menu page; WordPress adds
+        // -network to the hook of the same page in the network admin (3.1.0).
+        if ( 'toplevel_page_vigilante' !== $hook && 'toplevel_page_vigilante-network' !== $hook ) {
             return;
         }
 
@@ -2064,11 +2366,17 @@ class Vigilante_Admin {
 
         wp_localize_script( 'vigilante-admin', 'vigilanteAdmin', array(
             'ajaxUrl'       => admin_url( 'admin-ajax.php' ),
-            'selfBoxUrl'          => esc_url( admin_url( 'admin.php?page=vigilante&tab=file-integrity#vigilante-section-fi-self' ) ),
+            // Which screen sends the AJAX requests: 'network' marks the network
+            // admin, whose saves go to the network settings (3.1.0).
+            'context'       => $this->screen_context(),
+            // In the network admin, the network's own File Integrity, which has the same box (3.1.0).
+            'selfBoxUrl'          => esc_url( $this->tab_url( 'file-integrity' ) . '#vigilante-section-fi-self' ),
             'nonce'         => wp_create_nonce( 'vigilante_admin_nonce' ),
             'currentUserId' => get_current_user_id(),
             'logoutUrl'     => wp_logout_url( wp_login_url() ),
-            'adminUrl'      => admin_url( 'admin.php?page=vigilante' ),
+            // The search builds its links on this, so in the network admin it is the
+            // network admin: with admin_url() every result left it for the main site.
+            'adminUrl'      => 'network' === $this->screen_context() ? network_admin_url( 'admin.php?page=vigilante' ) : admin_url( 'admin.php?page=vigilante' ),
             'searchIndex'   => $this->get_search_index(),
             // The scan repaints this table from JavaScript, so the same gate
             // has to travel with it or half the screen keeps the dead button.
@@ -2085,9 +2393,10 @@ class Vigilante_Admin {
                 'confirm'             => __( 'Are you sure?', 'vigilante' ),
                 'ownIpCopied'         => __( 'Copied', 'vigilante' ),
                 'ownIpCopyFailed'     => __( 'It could not be copied: select the address and copy it by hand.', 'vigilante' ),
-                /* translators: %s: the IP address of the current administrator */
-                'ownIpConfirmAdd'     => __( 'Add %s to the IP Whitelist? A whitelisted address skips every firewall check, rate limiting included, and the address of a home or mobile connection usually changes from time to time. It is written in the list below and only applies once you save.', 'vigilante' ),
-                'ownIpPendingSave'    => __( 'Your IP address is in the IP Whitelist above, but it is not saved yet: click Save Settings to apply it.', 'vigilante' ),
+                'ownIpConfirmAdd'     => $this->own_ip_confirm_text(),
+                'ownIpPendingSave'    => 'site' === $this->screen_context()
+                    ? __( 'Your IP address is in the IP Whitelist above, but it is not saved yet: click Save site settings to apply it.', 'vigilante' )
+                    : __( 'Your IP address is in the IP Whitelist above, but it is not saved yet: click Save Settings to apply it.', 'vigilante' ),
                 'ownIpAlreadyListed'  => __( 'Your IP address is already in the IP Whitelist.', 'vigilante' ),
                 'reminderSent'        => __( 'Sent', 'vigilante' ),
                 'reminderFailed'      => __( 'It could not be sent.', 'vigilante' ),
@@ -2467,7 +2776,9 @@ class Vigilante_Admin {
         }
         $alarma = in_array( $tone, array( 'critical', 'off' ), true );
 
-        $link    = admin_url( 'admin.php?page=vigilante&tab=file-integrity#vigilante-section-fi-self' );
+        // This notice is also shown on every screen of the network admin, where
+        // the link stays in it (3.1.0).
+        $link    = $this->tab_url( 'file-integrity' ) . '#vigilante-section-fi-self';
         $network = is_multisite() && ! current_user_can( 'update_plugins' );
         ?>
         <div class="notice notice-<?php echo $alarma ? 'error' : 'warning'; ?> vigilante-self-notice">
@@ -2526,6 +2837,10 @@ class Vigilante_Admin {
     }
 
     public function show_admin_notices() {
+        if ( Vigilante_Settings::hidden_from_current_user() ) {
+            return;
+        }
+
         $this->maybe_show_self_protection_notice();
 
         // Activation notice
@@ -2546,7 +2861,7 @@ class Vigilante_Admin {
         }
 
         // Under Attack mode notice (non-dismissible, shown on all admin pages)
-        $ua_status = get_option( Vigilante_Under_Attack::OPTION_NAME, array() );
+        $ua_status = Vigilante_Settings::task_option_get( Vigilante_Under_Attack::OPTION_NAME, array() );
         if ( ! empty( $ua_status['active'] ) ) {
             $ua_remaining = ( $ua_status['activated_at'] + $ua_status['duration'] ) - time();
             if ( $ua_remaining > 0 ) {
@@ -2677,14 +2992,17 @@ class Vigilante_Admin {
      * Render settings page
      */
     public function render_settings_page() {
+        $this->setup_tabs();
+        $first = 'network' === $this->screen_context() ? 'network-sites' : 'dashboard';
+
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-        $this->current_tab = isset( $_GET['tab'] ) ? sanitize_key( $_GET['tab'] ) : 'dashboard';
+        $this->current_tab = isset( $_GET['tab'] ) ? sanitize_key( $_GET['tab'] ) : $first;
 
         if ( ! array_key_exists( $this->current_tab, $this->tabs ) ) {
-            $this->current_tab = 'dashboard';
+            $this->current_tab = $first;
         }
         ?>
-        <div class="wrap vigilante-admin-wrap">
+        <div class="wrap vigilante-admin-wrap vigilante-context-<?php echo esc_attr( $this->screen_context() ); ?>">
             <div class="vigilante-header-row">
                 <h1 class="vigilante-page-title">
                     <img src="<?php echo esc_url( VIGILANTE_ASSETS_URL . 'images/icon.png' ); ?>" alt="Vigilante" class="vigilante-title-icon">
@@ -2701,12 +3019,25 @@ class Vigilante_Admin {
                 </div>
             </div>
 
+            <?php if ( is_multisite() && ! Vigilante_Settings::network_config_active() && ! Vigilante_Network_Config::active_on_main_site() ) : // S7: every administrator of the site sees it. ?>
+            <div class="notice notice-warning inline vigilante-no-main-notice">
+                <p><?php esc_html_e( 'Vigilant is not active on the main site of this network, so there is no network configuration yet. This site keeps its own settings until a network administrator activates Vigilant there.', 'vigilante' ); ?></p>
+            </div>
+            <?php endif; ?>
+
             <?php $this->render_tabs(); ?>
 
             <div class="vigilante-content">
                 <div class="vigilante-main">
                     <?php $this->render_tab_content(); ?>
                 </div>
+                <?php
+                // The forms of the searches of the tables of sites, outside any
+                // form of the settings (render_sites_block()).
+                foreach ( $this->search_forms as $vg_form => $vg_tab ) :
+                    ?>
+                <form id="<?php echo esc_attr( $vg_form ); ?>" class="vigilante-sites-search-form" method="get" action="<?php echo esc_url( network_admin_url( 'admin.php' ) ); ?>" data-tab="<?php echo esc_attr( $vg_tab ); ?>" hidden></form>
+                <?php endforeach; ?>
                 <div class="vigilante-sidebar">
                     <?php $this->render_sidebar(); ?>
                 </div>
@@ -2741,7 +3072,7 @@ class Vigilante_Admin {
                     $is_disabled = true;
                 }
                 ?>
-                <a href="<?php echo esc_url( admin_url( 'admin.php?page=vigilante&tab=' . $tab_id ) ); ?>"
+                <a href="<?php echo esc_url( $this->tab_url( $tab_id ) ); ?>"
                    class="nav-tab <?php echo $this->current_tab === $tab_id ? 'nav-tab-active' : ''; ?> <?php echo $is_disabled ? 'vigilante-tab-disabled' : ''; ?>"
                    <?php if ( $is_disabled ) : ?>title="<?php esc_attr_e( 'Module Disabled', 'vigilante' ); ?>"<?php endif; ?>>
                     <?php echo esc_html( $tab_name ); ?>
@@ -2757,6 +3088,10 @@ class Vigilante_Admin {
      */
     private function render_tab_content() {
         $method = 'render_tab_' . str_replace( '-', '_', $this->current_tab );
+
+        if ( 'dashboard' !== $this->current_tab ) {
+            $this->render_scope_notice();
+        }
 
         if ( method_exists( $this, $method ) ) {
             $this->$method();
@@ -2795,12 +3130,14 @@ class Vigilante_Admin {
     private function get_section_for_display( $section ) {
         $local = $this->settings->get_section( $section );
 
-        if ( ! $this->shared_files_locked() ) {
+        // On a migrated network the stored configuration is already the
+        // network's with this site's own settings on top (3.1.0).
+        if ( ! $this->legacy_shared_lock() ) {
             return $local;
         }
 
         // shared_files_locked() is only true on multisite, where get_blog_option() exists.
-        $main = get_blog_option( get_main_site_id(), Vigilante_Settings::OPTION_NAME, array() );
+        $main = Vigilante_Settings::get_main_stored();
 
         if ( ! is_array( $main ) || empty( $main[ $section ] ) || ! is_array( $main[ $section ] ) ) {
             return $local;
@@ -2835,6 +3172,279 @@ class Vigilante_Admin {
      */
     private function main_site_files_locked() {
         return $this->shared_files_locked() && Vigilante_Settings::owns_shared_files();
+    }
+
+    /**
+     * Whether the 3.0.x lock of the shared file sections applies on this screen
+     *
+     * On a network not migrated yet the sections that build wp-config.php and
+     * .htaccess are dimmed and inert for whoever cannot change those files,
+     * with a notice in each. On a migrated network that is replaced by the
+     * read-only network settings and the single notice of the tab
+     * (network_field_locked(), S1 of the 3.1.0 sketches), and painting both
+     * would dim twice and say it twice.
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    private function legacy_shared_lock() {
+        return 'normal' === $this->screen_context() && $this->shared_files_locked();
+    }
+
+    /**
+     * Whether the login address of the main site is locked on this screen
+     *
+     * On a network not migrated yet, for an administrator of the main site
+     * without network rights, where the login screen of the subsites can be
+     * closed: that address is where they all sign in (L4 of the 3.1.0
+     * sketches). See Vigilante_Settings::get_main_site_file_settings().
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    private function main_login_url_locked() {
+        $main = Vigilante_Settings::get_main_site_file_settings();
+
+        return $this->legacy_shared_lock() && Vigilante_Settings::owns_shared_files()
+            && isset( $main['login_security'] ) && in_array( 'custom_login_url', $main['login_security'], true );
+    }
+
+    /**
+     * Why the Login Security switch of the main site is locked (L4 of the 3.1.0 sketches)
+     *
+     * Under the switch and as the answer of the switch handler, which refuses
+     * it the same way.
+     *
+     * @since 3.1.0
+     *
+     * @return string
+     */
+    private static function login_module_lock_note() {
+        return __( 'On the main site of this network, the login screen of the subsites depends on this module, so only a network administrator can switch it.', 'vigilante' );
+    }
+
+    /**
+     * The label that says whose a setting is, on a network (3.1.0)
+     *
+     * Network: one value for every site, changed in the network admin. This
+     * site: the site's own. Each site: in the network admin, a setting every
+     * site keeps for itself. Nothing on a single site or a network not
+     * migrated yet. Labels of S1 and R3 of the 3.1.0 sketches.
+     *
+     * In the network admin everything is the network's, so "Network" says
+     * nothing there and is not printed; only "Each site" marks what is not
+     * (Fernando, 19 Nov 2026, on the first review in a browser). On a site
+     * it stays: it is what says which settings that site cannot change.
+     *
+     * @since 3.1.0
+     *
+     * @param string $scope 'network', 'site' or 'each'.
+     */
+    private function render_scope_badge( $scope ) {
+        $context = $this->screen_context();
+
+        if ( 'normal' === $context ) {
+            return;
+        }
+
+        if ( 'site' === $scope && 'network' === $context ) {
+            $scope = 'each';
+        }
+
+        if ( 'network' === $scope && 'network' === $context ) {
+            return;
+        }
+
+        $labels = array(
+            'network' => array( __( 'Network', 'vigilante' ), 'networking' ),
+            'site'    => array( __( 'This site', 'vigilante' ), 'admin-home' ),
+            'each'    => array( __( 'Each site', 'vigilante' ), 'admin-multisite' ),
+        );
+
+        if ( ! isset( $labels[ $scope ] ) ) {
+            return;
+        }
+
+        printf(
+            '<span class="vigilante-scope-badge vigilante-scope-badge--%1$s"><span class="dashicons dashicons-%2$s" aria-hidden="true"></span>%3$s</span>',
+            esc_attr( $scope ),
+            esc_attr( $labels[ $scope ][1] ),
+            esc_html( $labels[ $scope ][0] )
+        );
+    }
+
+    /**
+     * The one notice of a tab of a site of a migrated network (S1 of the 3.1.0 sketches)
+     *
+     * Replaces the notice that each locked section carried in 3.0.x.
+     *
+     * @since 3.1.0
+     */
+    private function render_scope_notice() {
+        if ( 'site' !== $this->screen_context() ) {
+            return;
+        }
+        ?>
+        <div class="notice notice-info inline vigilante-scope-notice">
+            <?php if ( current_user_can( 'manage_network_options' ) ) : // G1: the same notice, with the place where they are changed. ?>
+            <p>
+                <?php
+                printf(
+                    /* translators: %s: link to the Vigilant screens of the network admin */
+                    esc_html__( 'Settings marked Network apply to every site and only a network administrator can change them, in %s. Settings marked This site belong to this site only.', 'vigilante' ),
+                    '<a href="' . esc_url( network_admin_url( 'admin.php?page=vigilante' ) ) . '">' . esc_html__( 'Network Admin › Vigilant', 'vigilante' ) . '</a>'
+                );
+                ?>
+            </p>
+            <?php else : ?>
+            <p><?php esc_html_e( 'Settings marked Network apply to every site and only a network administrator can change them. Settings marked This site belong to this site only.', 'vigilante' ); ?></p>
+            <?php endif; ?>
+        </div>
+        <?php
+    }
+
+    /**
+     * The confirmation of "Add your IP address to the IP Whitelist" (S2, B145)
+     *
+     * Shorter everywhere since 3.1.0, and true for each kind of site: on a
+     * subsite the list only exempts from the checks that run in PHP, because
+     * the server rules in .htaccess are the network's and use the main site's
+     * list.
+     *
+     * @since 3.1.0
+     *
+     * @return string
+     */
+    private function own_ip_confirm_text() {
+        if ( ! is_multisite() ) {
+            /* translators: %s: the IP address of the current administrator */
+            return __( 'Add %s to the IP Whitelist? It will skip every firewall check, rate limiting included. Save the settings to apply it.', 'vigilante' );
+        }
+
+        if ( Vigilante_Settings::owns_shared_files() ) {
+            /* translators: %s: the IP address of the current administrator */
+            return __( 'Add %s to this site\'s IP Whitelist? It will skip the firewall checks on this site, rate limiting included, and the server rules of the whole network. Save the settings to apply it.', 'vigilante' );
+        }
+
+        /* translators: %s: the IP address of the current administrator */
+        return __( 'Add %s to this site\'s IP Whitelist? It will skip the PHP firewall checks on this site, rate limiting included, but not the server rules, which use the main site\'s list. Save the settings to apply it.', 'vigilante' );
+    }
+
+    /**
+     * What the save button of a form says on this screen
+     *
+     * Each screen says what it saves (R3 and S1 of the 3.1.0 sketches).
+     *
+     * @since 3.1.0
+     *
+     * @return string
+     */
+    private function save_button_label() {
+        $context = $this->screen_context();
+
+        if ( 'network' === $context ) {
+            return __( 'Save network settings', 'vigilante' );
+        }
+
+        if ( 'site' === $context ) {
+            return __( 'Save site settings', 'vigilante' );
+        }
+
+        return __( 'Save Settings', 'vigilante' );
+    }
+
+    /**
+     * The save and reset buttons at the foot of a settings form
+     *
+     * On a site of a migrated network a form saves only the site's own
+     * settings, and only four forms have a field for one: the IP and
+     * User-Agent lists, the login address, the addresses left out of the
+     * Security Audit and the extra alert recipients. The other forms are read-
+     * only there, so they get no button (S4). Reset to Defaults is not offered
+     * on a site either: what it could reset there are lists, and resetting
+     * keeps lists, so it would do nothing (S1, the S14 pattern).
+     *
+     * @since 3.1.0
+     *
+     * @param string $section The form's section of vigilante_options.
+     */
+    private function render_form_buttons( $section ) {
+        $context = $this->screen_context();
+
+        if ( 'site' === $context && ! in_array( $section, array( 'firewall', 'login_security', 'activity_log', 'email' ), true ) ) {
+            return;
+        }
+
+        // A closed subsite has no field of its own left on this form: its login
+        // URL gives way to the address of the main site (L2, phase 4).
+        if ( 'site' === $context && 'login_security' === $section && Vigilante_Login_Security::subsite_login_closed() ) {
+            return;
+        }
+
+        $label = $this->save_button_label();
+        ?>
+        <p class="submit vigilante-submit-buttons">
+            <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php echo esc_attr( $label ); ?>">
+                <?php echo esc_html( $label ); ?>
+            </button>
+            <?php if ( 'site' !== $context ) : ?>
+            <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
+                <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
+            </button>
+            <?php endif; ?>
+        </p>
+        <?php
+    }
+
+    /**
+     * Whether this user may not clear the main site's Security Audit (H4)
+     *
+     * On a network the main site's log is where the actions of the network
+     * administrator are recorded, so clearing it takes network rights; its
+     * retention is a network setting since 3.1.0. Written with both calls in
+     * plain sight for the surface inventory (class-robots-txt.php:650 recipe).
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    private function main_log_locked() {
+        return is_multisite() && Vigilante_Settings::owns_shared_files() && ! current_user_can( 'manage_network_options' );
+    }
+
+    /**
+     * Whether a field is a network setting seen from a site, and so read-only
+     *
+     * On a site of a migrated network, the main site included, only the
+     * per-site settings are edited (Vigilante_Settings::get_site_keys()); the
+     * rest is the network's, and only the network admin changes it (decision 4
+     * of the 3.1.0 plan). The forms print disabled() with this for every field,
+     * so a disabled control is not sent and a save of the site's own lists
+     * does not look like an attempt to change the network. What is stored is
+     * still decided by Vigilante_Settings::store().
+     *
+     * @since 3.1.0
+     *
+     * @param string $name Field name as the form prints it.
+     * @return bool
+     */
+    public function network_field_locked( $name ) {
+        if ( 'site' !== $this->screen_context() ) {
+            return false;
+        }
+
+        if ( ! Vigilante_Settings::is_site_field( $name ) ) {
+            return true;
+        }
+
+        // A per-site setting this user may not write here: on the main site
+        // the two whitelists also build the .htaccess rules of every site, so
+        // they still need network rights there (R3).
+        $path = str_replace( array( '][', '[', ']' ), array( '.', '.', '' ), preg_replace( '/\[\]$/', '', (string) $name ) );
+
+        return ! Vigilante_Settings::may_write_site_key( $path );
     }
 
     /**
@@ -3001,6 +3611,13 @@ class Vigilante_Admin {
      * @return string Empty when the user can change every setting.
      */
     private function locked_file_settings_message() {
+        // On a migrated network the lists of locked settings decide nothing:
+        // what the write left out is what store() refused (3.1.0).
+        if ( Vigilante_Settings::network_config_active() ) {
+            $report = Vigilante_Settings::last_store_report();
+            return empty( $report['refused'] ) ? '' : ' ' . Vigilante_Settings::get_network_refused_notice();
+        }
+
         if ( ! Vigilante_Settings::get_locked_file_settings() ) {
             return '';
         }
@@ -3588,7 +4205,7 @@ class Vigilante_Admin {
      * @since 2.9.8
      */
     private function render_shared_files_notice() {
-        if ( ! $this->shared_files_locked() ) {
+        if ( ! $this->legacy_shared_lock() ) {
             return;
         }
         ?>
@@ -3684,6 +4301,85 @@ class Vigilante_Admin {
     }
 
     /**
+     * What a site administrator is told about the blocks of a network
+     *
+     * Since 3.1.0 login lockouts and rate limit blocks cover every site of a
+     * network (B146), and only a network administrator sees and lifts them.
+     * Without this line the Login tab of a subsite said "No IPs are currently
+     * blocked. All clear!" while addresses were blocked. Text approved by
+     * Fernando on 19 Nov 2026 (F1 of the 3.1.0 mockups).
+     *
+     * The long form names the Network sites screen, which only exists while
+     * Vigilant runs on the main site (network-wide or there): where it does
+     * not, the tabs use the short form, which stays true, because a network
+     * administrator lifts the blocks from the tab of any site.
+     *
+     * @since 3.1.0
+     *
+     * @param bool $short The shorter form: the answer to an unblock request,
+     *                    and the line of a network without that screen.
+     * @return string
+     */
+    public static function network_blocks_note( $short = false ) {
+        if ( $short ) {
+            return __( 'Blocked addresses apply to every site of the network: a network administrator unblocks them.', 'vigilante' );
+        }
+
+        return __( 'Blocked addresses apply to every site of the network. A network administrator sees and unblocks them in Network Admin › Vigilant › Network sites.', 'vigilante' );
+    }
+
+    /**
+     * The weekly Security Check of a site of a network that has not run
+     *
+     * On a network each site keeps its own weekly check, because it probes the
+     * site's own address (PLAN 4.3 of 3.1.0), and a site's scheduled tasks only
+     * run when somebody visits it or its wp-cron.php is called: with a server
+     * cron that only calls the main site, the check of the other sites never
+     * runs. Overdue is both things at once, so that neither a site that got
+     * Vigilant an hour ago nor one whose check was switched on again yesterday
+     * is told it is late: the scheduled run is more than a day past due, and
+     * the last scan of any kind, the button's included, is more than eight
+     * days old or never happened. Text approved by Fernando on 19 Nov 2026
+     * (F2 of the 3.1.0 mockups).
+     *
+     * @since 3.1.0
+     *
+     * @param array $last_scan      Result of Vigilante_Security_Analyzer::get_last_scan().
+     * @param bool  $weekly_enabled Whether the weekly check is on.
+     * @param int   $now            Current time, for the harness.
+     * @return string The line to show, or '' when it is not late.
+     */
+    public static function analyzer_overdue_line( $last_scan, $weekly_enabled, $now = 0 ) {
+        $now = $now ? (int) $now : time();
+
+        if ( ! is_multisite() || ! $weekly_enabled ) {
+            return '';
+        }
+
+        $next = wp_next_scheduled( 'vigilante_analyzer_weekly_scan' );
+
+        if ( ! $next || (int) $next > $now - DAY_IN_SECONDS ) {
+            return '';
+        }
+
+        $ran_at = ( is_array( $last_scan ) && ! empty( $last_scan['ran_at'] ) ) ? (int) $last_scan['ran_at'] : 0;
+
+        if ( $ran_at > $now - 8 * DAY_IN_SECONDS ) {
+            return '';
+        }
+
+        if ( ! $ran_at ) {
+            return __( 'This site\'s weekly check has not run yet. On a network, a site\'s scheduled tasks only run when someone visits it or its wp-cron.php is called. Scan now runs it right away.', 'vigilante' );
+        }
+
+        return sprintf(
+            /* translators: %s: relative time like "12 days" */
+            __( 'Overdue: this site\'s weekly check last ran %s ago. On a network, a site\'s scheduled tasks only run when someone visits it or its wp-cron.php is called. Scan now runs it right away.', 'vigilante' ),
+            human_time_diff( $ran_at, $now )
+        );
+    }
+
+    /**
      * The line that replaces the Approve button where it cannot be used
      *
      * @since 2.11.4
@@ -3707,22 +4403,50 @@ class Vigilante_Admin {
         $module_labels = $this->settings->get_module_labels();
         $module_name = isset( $module_labels[ $module_key ] ) ? $module_labels[ $module_key ] : $module_key;
         ?>
+        <?php
+        // G17: on a migrated network the switch is in Network sites, and a
+        // site shows it read-only.
+        $context     = $this->screen_context();
+        $network_url = network_admin_url( 'admin.php?page=vigilante&tab=network-sites#vigilante-section-network-modules' );
+        ?>
         <div class="notice notice-warning vigilante-module-disabled-notice">
             <p>
                 <strong><?php esc_html_e( 'Module Disabled', 'vigilante' ); ?></strong> - 
-                <?php 
-                printf(
-                    /* translators: %s: Module name */
-                    esc_html__( 'The %s module is currently disabled. Enable it from the Dashboard to use these settings.', 'vigilante' ),
-                    esc_html( $module_name )
-                );
+                <?php
+                if ( 'network' === $context ) {
+                    printf(
+                        /* translators: %s: Module name */
+                        esc_html__( 'The %s module is disabled for the whole network. Enable it in Network sites to use these settings.', 'vigilante' ),
+                        esc_html( $module_name )
+                    );
+                } elseif ( 'site' === $context ) {
+                    printf(
+                        /* translators: %s: Module name */
+                        esc_html__( 'The %s module is disabled for the whole network, and only a network administrator can enable it.', 'vigilante' ),
+                        esc_html( $module_name )
+                    );
+                } else {
+                    printf(
+                        /* translators: %s: Module name */
+                        esc_html__( 'The %s module is currently disabled. Enable it from the Dashboard to use these settings.', 'vigilante' ),
+                        esc_html( $module_name )
+                    );
+                }
                 ?>
             </p>
+            <?php if ( 'normal' === $context ) : ?>
             <p>
                 <a href="<?php echo esc_url( admin_url( 'admin.php?page=vigilante&tab=dashboard' ) ); ?>" class="button">
                     <?php esc_html_e( 'Go to Dashboard', 'vigilante' ); ?>
                 </a>
             </p>
+            <?php elseif ( 'network' === $context || current_user_can( 'manage_network_options' ) ) : ?>
+            <p>
+                <a href="<?php echo esc_url( $network_url ); ?>" class="button">
+                    <?php esc_html_e( 'Go to Network sites', 'vigilante' ); ?>
+                </a>
+            </p>
+            <?php endif; ?>
         </div>
         <?php
         return true;
@@ -3755,6 +4479,7 @@ class Vigilante_Admin {
         $categories     = isset( $last_scan['categories'] ) && is_array( $last_scan['categories'] ) ? $last_scan['categories'] : array();
         $weekly_enabled = ! isset( $analyzer_settings['weekly_scan_enabled'] ) || ! empty( $analyzer_settings['weekly_scan_enabled'] );
         $email_enabled  = ! empty( $analyzer_settings['email_on_regression'] );
+        $overdue_line   = self::analyzer_overdue_line( $last_scan, $weekly_enabled );
 
         /*
          * Self-protection caps the score, and it does so here and not only in
@@ -3807,6 +4532,12 @@ class Vigilante_Admin {
                         <span class="dashicons dashicons-clock" aria-hidden="true"></span>
                         <?php echo esc_html( $ran_at_human ); ?>
                     </p>
+                    <?php if ( '' !== $overdue_line ) : ?>
+                    <p class="vigilante-analyzer-overdue" data-role="overdue">
+                        <span class="dashicons dashicons-warning" aria-hidden="true"></span>
+                        <span><?php echo esc_html( $overdue_line ); ?></span>
+                    </p>
+                    <?php endif; ?>
                 </div>
                 <div class="vigilante-analyzer-actions">
                     <button type="button" class="button button-primary" id="vigilante-analyzer-scan">
@@ -4092,14 +4823,14 @@ class Vigilante_Admin {
                     </p>
                     <label class="vigilante-analyzer-toggle-option">
                         <input type="checkbox"
-                               name="security_analyzer[weekly_scan_enabled]"
+                               name="security_analyzer[weekly_scan_enabled]" <?php disabled( $this->network_field_locked( 'security_analyzer[weekly_scan_enabled]' ) ); ?>
                                value="1"
                                <?php checked( $weekly_enabled ); ?>>
                         <?php esc_html_e( 'Run a weekly automatic scan', 'vigilante' ); ?>
                     </label>
                     <label class="vigilante-analyzer-toggle-option">
                         <input type="checkbox"
-                               name="security_analyzer[email_on_regression]"
+                               name="security_analyzer[email_on_regression]" <?php disabled( $this->network_field_locked( 'security_analyzer[email_on_regression]' ) ); ?>
                                value="1"
                                <?php checked( $email_enabled ); ?>>
                         <?php esc_html_e( 'Email me when the score drops significantly', 'vigilante' ); ?>
@@ -4265,7 +4996,17 @@ class Vigilante_Admin {
             <div class="vigilante-status-card vigilante-configuration-card">
                 <h2><?php esc_html_e( 'Vigilant configuration', 'vigilante' ); ?></h2>
                 <p class="vigilante-score-kind description">
-                    <?php esc_html_e( 'How much of what Vigilant offers is switched on here.', 'vigilante' ); ?>
+                    <?php
+                    // On a migrated network the bar measures this site: the
+                    // network settings as they apply here plus its own (R5, S6).
+                    if ( 'site' !== $this->screen_context() ) {
+                        esc_html_e( 'How much of what Vigilant offers is switched on here.', 'vigilante' );
+                    } elseif ( current_user_can( 'manage_network_options' ) ) {
+                        esc_html_e( 'How much of what Vigilant offers is switched on for this site: the network settings as they apply here, plus this site\'s own.', 'vigilante' );
+                    } else {
+                        esc_html_e( 'How much of what Vigilant offers is switched on for this site: the network settings as they apply here, which a network administrator changes, plus this site\'s own.', 'vigilante' );
+                    }
+                    ?>
                 </p>
                 <div class="vigilante-configuration-level">
                     <div class="vigilante-configuration-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
@@ -4301,6 +5042,22 @@ class Vigilante_Admin {
 
                 <?php 
                 $recommendations = $this->get_security_recommendations( $options );
+                $vg_on_site      = 'site' === $this->screen_context();
+                $vg_net_admin    = current_user_can( 'manage_network_options' );
+
+                // The network's HTTPS options do nothing on a site whose address
+                // is still http:// (S6).
+                if ( $vg_on_site && 0 !== strpos( (string) get_option( 'home' ), 'https://' ) ) {
+                    $vg_headers = isset( $options['security_headers'] ) && is_array( $options['security_headers'] ) ? $options['security_headers'] : array();
+                    if ( ! empty( $vg_headers['redirect_http_to_https'] ) || ! empty( $vg_headers['fix_mixed_content'] ) || ! empty( $vg_headers['upgrade_insecure_requests'] ) || ! empty( $vg_headers['force_https'] ) ) {
+                        $recommendations[] = array(
+                            'icon'     => 'info-outline',
+                            'priority' => 'low',
+                            'message'  => __( 'This site\'s address still starts with http://, so the network\'s HTTPS options do not apply to it. A network administrator changes it in Network Admin › Sites.', 'vigilante' ),
+                            'network'  => false,
+                        );
+                    }
+                }
                 if ( ! empty( $recommendations ) ) : 
                 ?>
                 <div class="vigilante-recommendations">
@@ -4310,7 +5067,29 @@ class Vigilante_Admin {
                         <li>
                             <span class="dashicons dashicons-<?php echo esc_attr( $rec['icon'] ); ?> vigilante-priority-<?php echo esc_attr( $rec['priority'] ); ?>"></span>
                             <?php echo esc_html( $rec['message'] ); ?>
-                            <?php if ( ! empty( $rec['tab'] ) ) : ?>
+                            <?php if ( $vg_on_site && ! empty( $rec['tab'] ) ) : ?>
+                                <?php
+                                // A setting of the network: it is changed in the
+                                // network admin, never from a read-only field here (R5, S6).
+                                if ( $vg_net_admin ) {
+                                    esc_html_e( 'This is a network setting.', 'vigilante' );
+                                    $vg_net_tab = network_admin_url( 'admin.php?page=vigilante&tab=' . $rec['tab'] ) . ( ! empty( $rec['anchor'] ) ? '#' . sanitize_html_class( $rec['anchor'] ) : '' );
+                                    ?>
+                                    <a href="<?php echo esc_url( $vg_net_tab ); ?>">
+                                        <?php
+                                        printf(
+                                            /* translators: %s: name of a tab of Vigilant, such as Firewall */
+                                            esc_html__( 'Change it in Network Admin › Vigilant › %s', 'vigilante' ),
+                                            esc_html( isset( $this->tabs[ $rec['tab'] ] ) ? $this->tabs[ $rec['tab'] ] : $rec['tab'] )
+                                        );
+                                        ?>
+                                    </a>
+                                    <?php
+                                } else {
+                                    esc_html_e( 'This is a network setting: a network administrator changes it.', 'vigilante' );
+                                }
+                                ?>
+                            <?php elseif ( ! empty( $rec['tab'] ) ) : ?>
                                 <?php
                                 // The anchor takes the link to the setting itself, where the
                                 // tab scrolls and flashes it (hashFocusFlash in admin.js).
@@ -4337,7 +5116,14 @@ class Vigilante_Admin {
         $tone    = $summary['tone'];
         $state   = $summary['state'];
         $count   = count( $summary['findings'] );
-        $link    = admin_url( 'admin.php?page=vigilante&tab=file-integrity#vigilante-section-fi-self' );
+        $link    = $this->tab_url( 'file-integrity' ) . '#vigilante-section-fi-self';
+        $context = $this->screen_context();
+        // On the main site of a migrated network, a network administrator is
+        // sent to the screen of the whole installation (R5).
+        $to_network = 'site' === $context && Vigilante_Settings::owns_shared_files() && current_user_can( 'manage_network_options' );
+        if ( $to_network ) {
+            $link = network_admin_url( 'admin.php?page=vigilante' );
+        }
         ?>
         <div class="vigilante-self-strip vigilante-self-strip--<?php echo esc_attr( $tone ); ?>">
             <span class="dashicons dashicons-shield" aria-hidden="true"></span>
@@ -4356,11 +5142,19 @@ class Vigilante_Admin {
             <?php elseif ( ! empty( $state['last_check'] ) && 'off' !== $tone ) : ?>
             <span class="vigilante-self-strip-count">
                 <?php
-                printf(
-                    /* translators: %s: human time difference, like "2 hours" */
-                    esc_html__( 'checked %s ago', 'vigilante' ),
-                    esc_html( human_time_diff( (int) $state['last_check'], time() ) )
-                );
+                if ( 'site' === $context && ! Vigilante_Settings::owns_shared_files() ) {
+                    printf(
+                        /* translators: %s: human time difference, like "2 hours" */
+                        esc_html__( 'checked by the main site %s ago', 'vigilante' ),
+                        esc_html( human_time_diff( (int) $state['last_check'], time() ) )
+                    );
+                } else {
+                    printf(
+                        /* translators: %s: human time difference, like "2 hours" */
+                        esc_html__( 'checked %s ago', 'vigilante' ),
+                        esc_html( human_time_diff( (int) $state['last_check'], time() ) )
+                    );
+                }
                 ?>
             </span>
             <?php endif; ?>
@@ -4368,6 +5162,8 @@ class Vigilante_Admin {
                 <?php
                 if ( in_array( $tone, array( 'critical', 'off', 'warning' ), true ) ) {
                     esc_html_e( 'See what to do', 'vigilante' );
+                } elseif ( $to_network ) {
+                    esc_html_e( 'See in Network sites', 'vigilante' );
                 } else {
                     esc_html_e( 'See details', 'vigilante' );
                 }
@@ -4377,72 +5173,757 @@ class Vigilante_Admin {
         <?php
     }
 
-    private function render_tab_dashboard() {
-        $options = $this->settings->get_all_options();
-        $module_labels = $this->settings->get_module_labels();
-        $module_descriptions = $this->settings->get_module_descriptions();
-        $presets = $this->settings->get_presets();
-        $active_preset = get_option( 'vigilante_active_preset', '' );
+    /**
+     * Sites shown per page in the tables of the network admin (R1 and R3)
+     *
+     * @since 3.1.0
+     */
+    const NETWORK_SITES_PER_PAGE = 10;
 
-        // Calculate security score with more factors
-        $security_score = $this->calculate_security_score( $options );
+    /**
+     * Whether Vigilant runs on a site of the network
+     *
+     * @since 3.1.0
+     *
+     * @param int $blog_id Site ID.
+     * @return bool
+     */
+    private function vigilant_runs_on( $blog_id ) {
+        $basename = defined( 'VIGILANTE_PLUGIN_BASENAME' ) ? VIGILANTE_PLUGIN_BASENAME : 'vigilante/vigilante.php';
+        $sitewide = get_network_option( (int) get_main_network_id(), 'active_sitewide_plugins', array() );
 
-        // Security Analyzer (v2.1.0) — hydrate widget with the last persisted scan, if any.
-        if ( ! class_exists( 'Vigilante_Security_Analyzer' ) ) {
-            require_once VIGILANTE_INCLUDES_DIR . 'class-security-analyzer.php';
+        if ( is_array( $sitewide ) && isset( $sitewide[ $basename ] ) ) {
+            return true;
         }
-        $analyzer_instance       = new Vigilante_Security_Analyzer( $this->settings, $this->activity_log );
-        $analyzer_last_scan      = $analyzer_instance->get_last_scan();
-        $analyzer_history        = $analyzer_instance->get_score_history();
-        $analyzer_categories_def = Vigilante_Security_Analyzer::get_categories();
-        $analyzer_settings       = isset( $options['security_analyzer'] ) ? $options['security_analyzer'] : array();
+
+        return in_array( $basename, (array) get_blog_option( (int) $blog_id, 'active_plugins', array() ), true );
+    }
+
+    /**
+     * One page of the sites of the network, with the search of R1
+     *
+     * @since 3.1.0
+     *
+     * @param int|null    $paged  Page to show; null reads it from the address.
+     * @param string|null $search Search; null reads it from the address.
+     * @return array { sites: WP_Site[], total: int, paged: int, pages: int, search: string }
+     */
+    private function network_sites_page( $paged = null, $search = null ) {
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended -- Paging and searching a list, nothing is changed.
+        if ( null === $paged ) {
+            $paged = isset( $_GET['vgp'] ) ? absint( $_GET['vgp'] ) : 1;
+        }
+        if ( null === $search ) {
+            $search = isset( $_GET['vgs'] ) ? sanitize_text_field( wp_unslash( $_GET['vgs'] ) ) : '';
+        }
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended
+        $paged  = max( 1, (int) $paged );
+        $search = (string) $search;
+
+        $args = array(
+            'network_id' => (int) get_main_network_id(),
+            'deleted'    => 0,
+            'orderby'    => 'id',
+            'order'      => 'ASC',
+        );
+
+        if ( '' !== $search ) {
+            $args = array_merge( $args, $this->sites_search_args( $search ) );
+        }
+
+        $total = (int) get_sites( array_merge( $args, array( 'count' => true ) ) );
+        $pages = max( 1, (int) ceil( $total / self::NETWORK_SITES_PER_PAGE ) );
+        $paged = min( $paged, $pages );
+        $sites = get_sites(
+            array_merge(
+                $args,
+                array(
+                    'number' => self::NETWORK_SITES_PER_PAGE,
+                    'offset' => ( $paged - 1 ) * self::NETWORK_SITES_PER_PAGE,
+                )
+            )
+        );
+
+        return array(
+            'sites'  => $sites,
+            'total'  => $total,
+            'paged'  => $paged,
+            'pages'  => $pages,
+            'search' => $search,
+        );
+    }
+
+    /**
+     * The get_sites() arguments for what was typed in the search of the sites
+     *
+     * The table names each site as its address without the scheme
+     * (multisitio.test/demo1), but get_sites() searches the domain and the path
+     * one by one, so typing a name as the table shows it found nothing. An
+     * address with a path is split: the domain has to be a site's domain, and
+     * the path is searched as usual. Anything else, a scheme included, goes to
+     * the usual search.
+     *
+     * @since 3.1.0
+     *
+     * @param string $search What was typed.
+     * @return array
+     */
+    private function sites_search_args( $search ) {
+        $term  = (string) preg_replace( '#^[a-z][a-z0-9+.-]*://#i', '', trim( (string) $search ) );
+        $slash = strpos( $term, '/' );
+
+        if ( false !== $slash && $slash > 0 ) {
+            $domain = strtolower( substr( $term, 0, $slash ) );
+            $path   = substr( $term, $slash );
+
+            if ( get_sites( array( 'domain' => $domain, 'count' => true, 'network_id' => (int) get_main_network_id() ) ) ) {
+                $args = array( 'domain' => $domain );
+                if ( '/' !== $path ) {
+                    $args['search']         = $path;
+                    $args['search_columns'] = array( 'path' );
+                }
+                return $args;
+            }
+        }
+
+        return array( 'search' => '' === $term ? $search : $term );
+    }
+
+    /**
+     * The count of sites and the pager of a table of sites (R1)
+     *
+     * @since 3.1.0
+     *
+     * @param array  $page Result of network_sites_page().
+     * @param string $tab  Tab the links stay on.
+     */
+    private function render_sites_pager( $page, $tab ) {
+        $base = array(
+            'page' => 'vigilante',
+            'tab'  => $tab,
+        );
+        if ( '' !== $page['search'] ) {
+            // add_query_arg() does not encode the values it is given in an
+            // array: a search with & or # would cut the link of the pager.
+            $base['vgs'] = rawurlencode( $page['search'] );
+        }
         ?>
-        <div class="vigilante-dashboard">
-            <?php $this->render_self_protection_strip(); ?>
-            <?php $this->render_analyzer_widget( $analyzer_last_scan, $analyzer_history, $analyzer_categories_def, $analyzer_settings ); ?>
+        <span class="vigilante-sites-pager">
+            <span class="vigilante-sites-count">
+                <?php
+                printf(
+                    /* translators: %s: number of sites */
+                    esc_html( _n( '%s site', '%s sites', $page['total'], 'vigilante' ) ),
+                    esc_html( number_format_i18n( $page['total'] ) )
+                );
+                ?>
+            </span>
+            <?php if ( $page['pages'] > 1 ) : ?>
+                <?php if ( $page['paged'] > 1 ) : ?>
+                    <a class="button button-small vigilante-sites-page-link" data-vgp="<?php echo esc_attr( $page['paged'] - 1 ); ?>" href="<?php echo esc_url( add_query_arg( array_merge( $base, array( 'vgp' => $page['paged'] - 1 ) ), network_admin_url( 'admin.php' ) ) ); ?>" aria-label="<?php esc_attr_e( 'Previous page', 'vigilante' ); ?>">&lsaquo;</a>
+                <?php endif; ?>
+                <span>
+                    <?php
+                    printf(
+                        /* translators: 1: current page, 2: number of pages */
+                        esc_html__( '%1$s of %2$s', 'vigilante' ),
+                        esc_html( number_format_i18n( $page['paged'] ) ),
+                        esc_html( number_format_i18n( $page['pages'] ) )
+                    );
+                    ?>
+                </span>
+                <?php if ( $page['paged'] < $page['pages'] ) : ?>
+                    <a class="button button-small vigilante-sites-page-link" data-vgp="<?php echo esc_attr( $page['paged'] + 1 ); ?>" href="<?php echo esc_url( add_query_arg( array_merge( $base, array( 'vgp' => $page['paged'] + 1 ) ), network_admin_url( 'admin.php' ) ) ); ?>" aria-label="<?php esc_attr_e( 'Next page', 'vigilante' ); ?>">&rsaquo;</a>
+                <?php endif; ?>
+            <?php endif; ?>
+        </span>
+        <?php
+    }
 
-            <?php $this->render_configuration_card( $security_score, $options, $active_preset, $presets ); ?>
+    /**
+     * How a site is named in the tables of the network admin
+     *
+     * @since 3.1.0
+     *
+     * @param WP_Site $site Site.
+     * @return string
+     */
+    private function network_site_name( $site ) {
+        return untrailingslashit( $site->domain . $site->path );
+    }
 
-            <div class="vigilante-modules-grid">
-                <h2 id="vigilante-section-dashboard-modules"><?php esc_html_e( 'Security Modules', 'vigilante' ); ?></h2>
-                <p class="description"><?php esc_html_e( 'Enable or disable security modules. Each module controls a tab with detailed settings.', 'vigilante' ); ?></p>
-                <div class="vigilante-modules-list">
-                    <?php foreach ( $options['modules'] as $module => $enabled ) :
-                        $label = isset( $module_labels[ $module ] ) ? $module_labels[ $module ] : ucwords( str_replace( '_', ' ', $module ) );
-                        $description = isset( $module_descriptions[ $module ] ) ? $module_descriptions[ $module ] : '';
-                        $vg_module_locked = $this->main_site_files_locked() && in_array( $module, Vigilante_Settings::get_main_site_file_settings()['modules'], true );
-                        ?>
-                        <div class="vigilante-module-item <?php echo $enabled ? 'enabled' : 'disabled'; ?>">
-                            <div class="vigilante-module-header">
-                                <span class="vigilante-module-status"></span>
-                                <span class="vigilante-module-name"><?php echo esc_html( $label ); ?></span>
-                                <label class="vigilante-toggle">
-                                    <?php
-                                    /* translators: %s: Security module name, for example Firewall. */
-                                    $toggle_label = sprintf( __( 'Enable %s', 'vigilante' ), $label );
-                                    ?>
-                                    <input type="checkbox"
-                                           name="modules[<?php echo esc_attr( $module ); ?>]"
-                                           value="1"
-                                           <?php checked( $enabled ); ?>
-                                           <?php disabled( $vg_module_locked ); ?>
-                                           aria-label="<?php echo esc_attr( $toggle_label ); ?>"
-                                           data-module="<?php echo esc_attr( $module ); ?>">
-                                    <span class="vigilante-toggle-slider"></span>
-                                </label>
-                            </div>
-                            <?php if ( $description ) : ?>
-                            <p class="vigilante-module-desc"><?php echo esc_html( $description ); ?></p>
-                            <?php endif; ?>
-                            <?php if ( $vg_module_locked ) : ?>
-                            <p class="vigilante-module-desc"><?php esc_html_e( 'On the main site of a network this module also writes files every site shares, so only a network administrator can switch it.', 'vigilante' ); ?></p>
-                            <?php endif; ?>
-                        </div>
-                    <?php endforeach; ?>
+    /**
+     * The IP lists of each site, counted, in the Firewall tab of the network admin (R3)
+     *
+     * Each site edits its own lists; here they are only counted, with a link
+     * to the tab that edits them.
+     *
+     * @since 3.1.0
+     */
+    private function render_network_site_lists() {
+        $this->render_sites_block( 'lists' );
+    }
+
+    /**
+     * A table of sites of the network admin, with its search and its pager (R1 and R3)
+     *
+     * The search answers as the person types and the pager without reloading
+     * the page (Fernando, 19 Nov 2026, on the first review in a browser), as
+     * the search of the Security Audit does: ajax_network_sites_table() paints
+     * the same table. Without JavaScript the search is a form and the pager
+     * links, as before.
+     *
+     * The search is not a <form> here, because in the Firewall tab this table
+     * sits inside the form of the settings, and a form cannot hold another:
+     * the browser ends the outer one at the inner </form>, which left the
+     * Server Protection fields and the save button of the network Firewall
+     * outside any form, so saving did nothing (found on 20 Nov 2026). Its
+     * fields name their own form with the form attribute, and that form is
+     * printed empty after the content of the tab (render_admin_page()).
+     *
+     * @since 3.1.0
+     *
+     * @param string $which 'sites' (R1) or 'lists' (R3).
+     */
+    private function render_sites_block( $which ) {
+        $page  = $this->network_sites_page();
+        $tab   = 'lists' === $which ? 'firewall' : 'network-sites';
+        $input = 'vigilante-sites-search-' . $which;
+        $form  = $input . '-form';
+
+        $this->search_forms[ $form ] = $tab;
+        ?>
+        <div class="vigilante-sites-block" data-table="<?php echo esc_attr( $which ); ?>">
+            <div class="vigilante-sites-tablenav">
+                <div class="vigilante-sites-search" role="search">
+                    <input type="hidden" name="page" value="vigilante" form="<?php echo esc_attr( $form ); ?>">
+                    <input type="hidden" name="tab" value="<?php echo esc_attr( $tab ); ?>" form="<?php echo esc_attr( $form ); ?>">
+                    <label class="screen-reader-text" for="<?php echo esc_attr( $input ); ?>"><?php esc_html_e( 'Search sites', 'vigilante' ); ?></label>
+                    <input type="search" id="<?php echo esc_attr( $input ); ?>" name="vgs" value="<?php echo esc_attr( $page['search'] ); ?>" placeholder="<?php esc_attr_e( 'Search sites', 'vigilante' ); ?>" autocomplete="off" form="<?php echo esc_attr( $form ); ?>">
                 </div>
+                <?php $this->render_sites_pager( $page, $tab ); ?>
             </div>
+            <div class="vigilante-sites-results">
+                <?php
+                if ( 'lists' === $which ) {
+                    $this->render_network_lists_table( $page );
+                } else {
+                    $this->render_network_sites_table( $page );
+                }
+                ?>
+            </div>
+        </div>
+        <?php
+    }
 
-            <div class="vigilante-presets-card">
+    /**
+     * AJAX: one page of a table of sites of the network admin, for the search as you type (R1 and R3)
+     *
+     * Paints what the screen paints, for the same person: a network
+     * administrator, on the site that owns the network configuration.
+     *
+     * @since 3.1.0
+     */
+    public function ajax_network_sites_table() {
+        check_ajax_referer( 'vigilante_admin_nonce', 'nonce' );
+
+        if ( ! is_multisite() || ! Vigilante_Settings::network_config_active() || ! Vigilante_Settings::owns_shared_files() || ! current_user_can( 'manage_network_options' ) ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
+
+        $which  = isset( $_POST['table'] ) && 'lists' === sanitize_key( wp_unslash( $_POST['table'] ) ) ? 'lists' : 'sites';
+        $paged  = isset( $_POST['paged'] ) ? absint( $_POST['paged'] ) : 1;
+        $search = isset( $_POST['s'] ) ? sanitize_text_field( wp_unslash( $_POST['s'] ) ) : '';
+        $page   = $this->network_sites_page( $paged, $search );
+
+        ob_start();
+        $this->render_sites_pager( $page, 'lists' === $which ? 'firewall' : 'network-sites' );
+        $pager = (string) ob_get_clean();
+
+        ob_start();
+        if ( 'lists' === $which ) {
+            $this->render_network_lists_table( $page );
+        } else {
+            $this->render_network_sites_table( $page );
+        }
+        $table = (string) ob_get_clean();
+
+        wp_send_json_success(
+            array(
+                'pager' => $pager,
+                'table' => $table,
+            )
+        );
+    }
+
+    /**
+     * The table of the IP and User-Agent lists of each site, counted (R3)
+     *
+     * @since 3.1.0
+     *
+     * @param array $page Result of network_sites_page().
+     */
+    private function render_network_lists_table( $page ) {
+        $main = (int) get_main_site_id();
+        ?>
+        <table class="widefat striped vigilante-sites-table">
+            <thead>
+                <tr>
+                    <th scope="col"><?php esc_html_e( 'Site', 'vigilante' ); ?></th>
+                    <th scope="col"><?php esc_html_e( 'IP Whitelist', 'vigilante' ); ?></th>
+                    <th scope="col"><?php esc_html_e( 'IP Blacklist', 'vigilante' ); ?></th>
+                    <th scope="col"><?php esc_html_e( 'User-Agents not treated as bots', 'vigilante' ); ?></th>
+                    <th scope="col"><?php esc_html_e( 'User-Agent Blacklist', 'vigilante' ); ?></th>
+                    <th scope="col"><span class="screen-reader-text"><?php esc_html_e( 'Edit', 'vigilante' ); ?></span></th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php
+                foreach ( $page['sites'] as $site ) :
+                    $id     = (int) $site->blog_id;
+                    $raw    = Vigilante_Settings::get_blog_raw( $id, array() );
+                    $fw     = ( is_array( $raw ) && isset( $raw['firewall'] ) && is_array( $raw['firewall'] ) ) ? $raw['firewall'] : array();
+                    $runs   = $this->vigilant_runs_on( $id );
+                    ?>
+                <tr>
+                    <td>
+                        <?php echo esc_html( $this->network_site_name( $site ) ); ?>
+                        <?php if ( $id === $main ) : ?>
+                            <span class="description"><?php esc_html_e( '(main, used in .htaccess)', 'vigilante' ); ?></span>
+                        <?php endif; ?>
+                    </td>
+                    <?php if ( $runs ) : ?>
+                    <td><?php echo esc_html( number_format_i18n( count( (array) ( $fw['ip_whitelist'] ?? array() ) ) ) ); ?></td>
+                    <td><?php echo esc_html( number_format_i18n( count( (array) ( $fw['ip_blacklist'] ?? array() ) ) ) ); ?></td>
+                    <td><?php echo esc_html( number_format_i18n( count( (array) ( $fw['ua_whitelist'] ?? array() ) ) ) ); ?></td>
+                    <td><?php echo esc_html( number_format_i18n( count( (array) ( $fw['ua_blacklist'] ?? array() ) ) ) ); ?></td>
+                    <td><a href="<?php echo esc_url( get_admin_url( $id, 'admin.php?page=vigilante&tab=firewall' ) ); ?>"><?php esc_html_e( 'Edit', 'vigilante' ); ?></a></td>
+                    <?php else : ?>
+                    <td colspan="5"><span class="vigilante-pill vigilante-pill--off"><?php esc_html_e( 'Not active', 'vigilante' ); ?></span></td>
+                    <?php endif; ?>
+                </tr>
+                <?php endforeach; ?>
+            </tbody>
+        </table>
+        <?php
+    }
+
+    /**
+     * What a site keeps for itself, in a few words, for the table of R1
+     *
+     * @since 3.1.0
+     *
+     * @param array $raw The site's vigilante_options.
+     * @return string
+     */
+    private function own_settings_summary( $raw ) {
+        $raw   = is_array( $raw ) ? $raw : array();
+        $fw    = ( isset( $raw['firewall'] ) && is_array( $raw['firewall'] ) ) ? $raw['firewall'] : array();
+        $parts = array();
+
+        $white = count( (array) ( $fw['ip_whitelist'] ?? array() ) );
+        if ( $white > 0 ) {
+            /* translators: %s: number of IP addresses or ranges */
+            $parts[] = sprintf( _n( '%s whitelisted IP', '%s whitelisted IPs', $white, 'vigilante' ), number_format_i18n( $white ) );
+        }
+
+        $black = count( (array) ( $fw['ip_blacklist'] ?? array() ) );
+        if ( $black > 0 ) {
+            /* translators: %s: number of IP addresses or ranges */
+            $parts[] = sprintf( _n( '%s entry in the IP blacklist', '%s entries in the IP blacklist', $black, 'vigilante' ), number_format_i18n( $black ) );
+        }
+
+        $ua = count( (array) ( $fw['ua_whitelist'] ?? array() ) ) + count( (array) ( $fw['ua_blacklist'] ?? array() ) );
+        if ( $ua > 0 ) {
+            /* translators: %s: number of User-Agent entries */
+            $parts[] = sprintf( _n( '%s User-Agent entry', '%s User-Agent entries', $ua, 'vigilante' ), number_format_i18n( $ua ) );
+        }
+
+        if ( ! empty( $raw['login_security']['custom_login_url'] ) ) {
+            $parts[] = __( 'own login URL', 'vigilante' );
+        }
+
+        if ( ! empty( $raw['email']['additional_recipients'] ) ) {
+            $parts[] = __( 'own alert recipients', 'vigilante' );
+        }
+
+        if ( ! $parts ) {
+            return __( 'None', 'vigilante' );
+        }
+
+        /* translators: separator between the items of a list */
+        return implode( _x( ', ', 'list separator', 'vigilante' ), $parts );
+    }
+
+    /**
+     * Network sites: the first screen of the network admin (R1 of the 3.1.0 sketches)
+     *
+     * What belongs to the whole installation: self-protection, the sites with
+     * their Security Check and their own settings, the blocks of the network,
+     * the one File Integrity scan, the scheduled tasks and how much of Vigilant
+     * the network settings switch on. There is no network dashboard: each site
+     * has its own, the main site included.
+     *
+     * @since 3.1.0
+     */
+    private function render_tab_network_sites() {
+        // The report and the self-protection strip, with the padding and the
+        // rule of a section: loose in the white box of the tab they touched
+        // its sides (Fernando, 19 Nov 2026, on the first review in a browser).
+        ?>
+        <div class="vigilante-network-sites-head">
+            <?php
+            $this->render_migration_report();
+            $this->render_self_protection_strip();
+            ?>
+        </div>
+        <?php
+
+        $options = $this->settings->get_all_options();
+
+        // The network configuration first, then the sites (Fernando, 19 Nov
+        // 2026): the bar and right below it the switches it counts, as on each
+        // site's Dashboard (G15), and the weekly Security Check of every site.
+        $this->render_network_configuration_card( $this->calculate_security_score( $options ) );
+        $this->render_modules_grid( $options, 'vigilante-section-network-modules' );
+
+        // The presets and Under Attack act on the network settings, so in a
+        // migrated network they are here, right below the module switches, as
+        // on each site's Dashboard (Fernando, 19 Nov 2026: until then they were
+        // in Settings & Tools, apart from the modules, after R4 and G9).
+        $this->render_presets_card( $this->settings->get_presets(), get_option( 'vigilante_active_preset', '' ) );
+        $this->render_network_weekly_check( isset( $options['security_analyzer'] ) ? (array) $options['security_analyzer'] : array() );
+        ?>
+        <div id="vigilante-section-network-sites" class="vigilante-settings-section">
+            <h2><?php esc_html_e( 'Sites of the network', 'vigilante' ); ?></h2>
+            <p class="description"><?php esc_html_e( 'Security Check runs on each site, because it checks that site\'s own address.', 'vigilante' ); ?></p>
+            <?php $this->render_sites_block( 'sites' ); ?>
+        </div>
+
+        <?php
+        $this->render_network_blocks();
+        $this->render_network_integrity_summary();
+        $this->render_network_tasks_summary();
+    }
+
+    /**
+     * The table of the sites of the network, with their Security Check and their own settings (R1)
+     *
+     * @since 3.1.0
+     *
+     * @param array $page Result of network_sites_page().
+     */
+    private function render_network_sites_table( $page ) {
+        $main = (int) get_main_site_id();
+        ?>
+            <table class="widefat striped vigilante-sites-table">
+                <thead>
+                    <tr>
+                        <th scope="col"><?php esc_html_e( 'Site', 'vigilante' ); ?></th>
+                        <th scope="col"><?php esc_html_e( 'Vigilant', 'vigilante' ); ?></th>
+                        <th scope="col"><?php esc_html_e( 'Security Check', 'vigilante' ); ?></th>
+                        <th scope="col"><?php esc_html_e( 'Own settings', 'vigilante' ); ?></th>
+                        <th scope="col"><span class="screen-reader-text"><?php esc_html_e( 'Open', 'vigilante' ); ?></span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php
+                    foreach ( $page['sites'] as $site ) :
+                        $id   = (int) $site->blog_id;
+                        $runs = $this->vigilant_runs_on( $id );
+                        $scan = $runs ? get_blog_option( $id, 'vigilante_analyzer_last_scan', null ) : null;
+                        ?>
+                    <tr>
+                        <td>
+                            <?php echo esc_html( $this->network_site_name( $site ) ); ?>
+                            <?php if ( $id === $main ) : ?>
+                                <span class="description"><?php esc_html_e( '(main)', 'vigilante' ); ?></span>
+                            <?php endif; ?>
+                        </td>
+                        <td>
+                            <?php if ( $runs ) : ?>
+                                <span class="vigilante-pill vigilante-pill--ok"><?php esc_html_e( 'Active', 'vigilante' ); ?></span>
+                            <?php else : ?>
+                                <span class="vigilante-pill vigilante-pill--off"><?php esc_html_e( 'Not active', 'vigilante' ); ?></span>
+                            <?php endif; ?>
+                        </td>
+                        <td>
+                            <?php
+                            if ( ! $runs ) {
+                                echo '&mdash;';
+                            } elseif ( is_array( $scan ) && ! empty( $scan['ran_at'] ) && isset( $scan['score'] ) ) {
+                                $vg_score = (int) $scan['score'];
+                                $vg_grade = class_exists( 'Vigilante_SA_Helpers' ) ? Vigilante_SA_Helpers::grade_for_score( $vg_score ) : '';
+                                printf(
+                                    '<span class="vigilante-site-grade vigilante-site-grade--%1$s">%2$s</span> %3$s',
+                                    esc_attr( strtolower( $vg_grade ) ),
+                                    esc_html( $vg_grade ),
+                                    esc_html( number_format_i18n( $vg_score ) )
+                                );
+                            } else {
+                                esc_html_e( 'Not run yet', 'vigilante' );
+                            }
+                            ?>
+                        </td>
+                        <td><?php echo $runs ? esc_html( $this->own_settings_summary( Vigilante_Settings::get_blog_raw( $id, array() ) ) ) : '&mdash;'; ?></td>
+                        <td>
+                            <?php if ( $runs ) : ?>
+                                <a href="<?php echo esc_url( get_admin_url( $id, 'admin.php?page=vigilante' ) ); ?>"><?php esc_html_e( 'Open', 'vigilante' ); ?></a>
+                            <?php endif; ?>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+        <?php
+    }
+
+    /**
+     * The weekly Security Check of every site, in the network admin (G15)
+     *
+     * Each site still runs its own, because it probes that site's address;
+     * the main site's daily pass schedules or drops it on each site to match
+     * this setting (Vigilante_Network_Tasks::align_weekly_check()).
+     *
+     * @since 3.1.0
+     *
+     * @param array $analyzer The security_analyzer section.
+     */
+    private function render_network_weekly_check( $analyzer ) {
+        $weekly_enabled = ! isset( $analyzer['weekly_scan_enabled'] ) || ! empty( $analyzer['weekly_scan_enabled'] );
+        $email_enabled  = ! empty( $analyzer['email_on_regression'] );
+        ?>
+        <div id="vigilante-section-network-weekly" class="vigilante-settings-section">
+            <div class="vigilante-analyzer-weekly">
+                <h2><?php esc_html_e( 'Automatic weekly scan', 'vigilante' ); ?><?php $this->render_scope_badge( 'network' ); ?></h2>
+                <p class="description">
+                    <?php esc_html_e( 'Each site runs this check once a week in the background, when its scheduled tasks run. With email alerts on, a site whose score drops by 10 points or more, or where a new critical check starts failing, tells its alert recipients.', 'vigilante' ); ?>
+                </p>
+                <label class="vigilante-analyzer-toggle-option">
+                    <input type="checkbox" name="security_analyzer[weekly_scan_enabled]" value="1" <?php checked( $weekly_enabled ); ?>>
+                    <?php esc_html_e( 'Run a weekly automatic scan on every site', 'vigilante' ); ?>
+                </label>
+                <label class="vigilante-analyzer-toggle-option">
+                    <input type="checkbox" name="security_analyzer[email_on_regression]" value="1" <?php checked( $email_enabled ); ?>>
+                    <?php esc_html_e( 'Email a site\'s alert recipients when its score drops significantly', 'vigilante' ); ?>
+                </label>
+            </div>
+        </div>
+        <?php
+    }
+
+    /**
+     * The blocks of the network, with the way to lift them (R1, B146)
+     *
+     * Since 3.1.0 a login lockout and a rate limit block cover every site of a
+     * network, and only a network administrator sees and lifts them; the tab
+     * of a site sends here (network_blocks_note()). The tables are the ones
+     * the Login Security and Firewall tabs had, with the same buttons.
+     *
+     * @since 3.1.0
+     */
+    private function render_network_blocks() {
+        // login_counter_is_shared(): on the main site too, whose table is the
+        // network's (third blind round of 3.1.0; until then this list was
+        // empty while a login lockout was running).
+        $lockouts = $this->database->login_counter_is_shared() ? $this->database->get_active_lockouts() : array();
+        $blocks   = Vigilante_Firewall::get_active_blocks();
+        ?>
+        <div id="vigilante-section-network-blocks" class="vigilante-settings-section vigilante-lockout-section">
+            <h2><?php esc_html_e( 'Blocked IPs', 'vigilante' ); ?></h2>
+            <?php if ( ! $lockouts && ! $blocks ) : ?>
+                <p>
+                    <span class="dashicons dashicons-yes-alt" style="color: #00a32a;" aria-hidden="true"></span>
+                    <?php esc_html_e( 'No IPs are currently blocked. All clear!', 'vigilante' ); ?>
+                </p>
+            <?php endif; ?>
+            <?php if ( $lockouts ) : ?>
+                <table class="wp-list-table widefat fixed striped">
+                    <thead>
+                        <tr>
+                            <th><?php esc_html_e( 'IP Address', 'vigilante' ); ?></th>
+                            <th><?php esc_html_e( 'Attempts', 'vigilante' ); ?></th>
+                            <th><?php esc_html_e( 'Blocked Until', 'vigilante' ); ?></th>
+                            <th><?php esc_html_e( 'Actions', 'vigilante' ); ?></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ( $lockouts as $lockout ) : ?>
+                        <tr>
+                            <td><code><?php echo esc_html( $lockout->ip_address ); ?></code></td>
+                            <td><?php echo esc_html( $lockout->attempts ); ?></td>
+                            <td><?php echo esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), strtotime( $lockout->locked_until . ' UTC' ) ) ); ?></td>
+                            <td>
+                                <button type="button" class="button button-small vigilante-clear-lockout" data-ip="<?php echo esc_attr( $lockout->ip_address ); ?>">
+                                    <?php esc_html_e( 'Unblock', 'vigilante' ); ?>
+                                </button>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+                <p>
+                    <button type="button" class="button vigilante-clear-all-lockouts"><?php esc_html_e( 'Unblock All IPs', 'vigilante' ); ?></button>
+                </p>
+            <?php endif; ?>
+            <?php if ( $blocks ) : ?>
+                <h3><?php esc_html_e( 'Currently Blocked IPs', 'vigilante' ); ?></h3>
+                <table class="wp-list-table widefat fixed striped">
+                    <thead>
+                        <tr>
+                            <th><?php esc_html_e( 'IP Address', 'vigilante' ); ?></th>
+                            <th><?php esc_html_e( 'Blocked', 'vigilante' ); ?></th>
+                            <th><?php esc_html_e( 'Expires in', 'vigilante' ); ?></th>
+                            <th><?php esc_html_e( 'Strikes', 'vigilante' ); ?></th>
+                            <th><?php esc_html_e( 'Action', 'vigilante' ); ?></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ( $blocks as $blocked_ip => $block_data ) : ?>
+                        <tr>
+                            <td><code><?php echo esc_html( $blocked_ip ); ?></code></td>
+                            <td><?php echo esc_html( human_time_diff( $block_data['blocked_at'] ) . ' ' . __( 'ago', 'vigilante' ) ); ?></td>
+                            <td><?php echo esc_html( human_time_diff( time(), $block_data['expires'] ) ); ?></td>
+                            <td><?php echo esc_html( $block_data['strikes'] ?? 1 ); ?></td>
+                            <td>
+                                <button type="button" class="button button-small vigilante-unblock-firewall-ip" data-ip="<?php echo esc_attr( $blocked_ip ); ?>">
+                                    <?php esc_html_e( 'Unblock', 'vigilante' ); ?>
+                                </button>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            <?php endif; ?>
+        </div>
+        <?php
+    }
+
+    /**
+     * The one File Integrity scan of the installation, in short (R1)
+     *
+     * @since 3.1.0
+     */
+    private function render_network_integrity_summary() {
+        $last    = (int) Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_scan', 0 );
+        $results = Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_results', array() );
+        $found   = 0;
+
+        foreach ( array( 'modified', 'missing', 'suspicious', 'extra', 'new' ) as $bucket ) {
+            if ( is_array( $results ) && ! empty( $results[ $bucket ] ) && is_array( $results[ $bucket ] ) ) {
+                $found += count( $results[ $bucket ] );
+            }
+        }
+        ?>
+        <div id="vigilante-section-network-integrity" class="vigilante-settings-section">
+            <h2><?php esc_html_e( 'File Integrity', 'vigilante' ); ?></h2>
+            <p>
+                <?php
+                if ( $last > 0 ) {
+                    printf(
+                        /* translators: %s: date and time of the last scan */
+                        esc_html__( 'One scan for the whole installation, from the main site. Last one: %s.', 'vigilante' ),
+                        esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $last ) )
+                    );
+                } else {
+                    esc_html_e( 'One scan for the whole installation, from the main site.', 'vigilante' );
+                    echo ' ';
+                    esc_html_e( 'Not run yet', 'vigilante' );
+                }
+                ?>
+            </p>
+            <?php if ( $found > 0 ) : ?>
+            <p>
+                <strong>
+                    <?php
+                    printf(
+                        /* translators: %s: number of findings */
+                        esc_html( _n( '%s finding to review', '%s findings to review', $found, 'vigilante' ) ),
+                        esc_html( number_format_i18n( $found ) )
+                    );
+                    ?>
+                </strong>
+                <a class="button button-small" href="<?php echo esc_url( $this->tab_url( 'file-integrity' ) ); ?>"><?php esc_html_e( 'Review', 'vigilante' ); ?></a>
+            </p>
+            <?php endif; ?>
+        </div>
+        <?php
+    }
+
+    /**
+     * The scheduled tasks of the network, in short (R1)
+     *
+     * @since 3.1.0
+     */
+    private function render_network_tasks_summary() {
+        $state    = class_exists( 'Vigilante_Network_Tasks' ) ? Vigilante_Network_Tasks::get_state() : array();
+        $finished = isset( $state['finished'] ) ? (int) $state['finished'] : 0;
+        ?>
+        <div id="vigilante-section-network-tasks" class="vigilante-settings-section">
+            <h2><?php esc_html_e( 'Scheduled tasks', 'vigilante' ); ?></h2>
+            <p><?php esc_html_e( 'The main site runs them for the whole network, so a server cron that calls its wp-cron.php is enough.', 'vigilante' ); ?></p>
+            <p>
+                <?php
+                if ( $finished > 0 ) {
+                    printf(
+                        /* translators: %s: date and time */
+                        esc_html__( 'Last daily maintenance: %s.', 'vigilante' ),
+                        esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $finished ) )
+                    );
+                } else {
+                    esc_html_e( 'Last daily maintenance:', 'vigilante' );
+                    echo ' ';
+                    esc_html_e( 'Not run yet', 'vigilante' );
+                }
+                ?>
+            </p>
+        </div>
+        <?php
+    }
+
+    /**
+     * The configuration bar of the network settings (R1)
+     *
+     * The same bar as each site's Dashboard, measured on the network settings.
+     *
+     * @since 3.1.0
+     *
+     * @param int $security_score Result of calculate_security_score().
+     */
+    private function render_network_configuration_card( $security_score ) {
+        $level = max( 0, min( 100, (int) $security_score ) );
+        ?>
+        <div id="vigilante-section-network-configuration" class="vigilante-status-card vigilante-configuration-card">
+            <h2><?php esc_html_e( 'Vigilant configuration', 'vigilante' ); ?><?php $this->render_scope_badge( 'network' ); ?></h2>
+            <p class="vigilante-score-kind description">
+                <?php esc_html_e( 'How much of what Vigilant offers is switched on in the network settings. Each site\'s Dashboard shows its own, with that site\'s settings added.', 'vigilante' ); ?>
+            </p>
+            <div class="vigilante-configuration-level">
+                <div class="vigilante-configuration-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+                     aria-valuenow="<?php echo esc_attr( $level ); ?>"
+                     aria-label="<?php esc_attr_e( 'Vigilant configuration', 'vigilante' ); ?>">
+                    <span class="vigilante-configuration-bar-fill" style="width: <?php echo esc_attr( $level ); ?>%;"></span>
+                </div>
+                <strong class="vigilante-configuration-percent"><?php echo esc_html( $level ); ?>%</strong>
+            </div>
+        </div>
+        <?php
+    }
+
+    /**
+     * The presets and the Under Attack card
+     *
+     * On the Dashboard of a single site or of a network not migrated yet, and
+     * in Network sites of the network admin of a migrated network (R4, moved there on 19 Nov 2026).
+     *
+     * @since 3.1.0 (moved out of render_tab_dashboard())
+     *
+     * @param array  $presets       Presets.
+     * @param string $active_preset Active preset id.
+     */
+    private function render_presets_card( $presets, $active_preset ) {
+        ?>
+            <div id="vigilante-section-presets" class="vigilante-presets-card">
                 <h2><?php esc_html_e( 'Quick Configuration Presets', 'vigilante' ); ?></h2>
                 <p><?php esc_html_e( 'Apply a preset to quickly set up recommended settings for standard or maximum security level.', 'vigilante' ); ?></p>
                 <div class="vigilante-presets-grid">
@@ -4500,7 +5981,723 @@ class Vigilante_Admin {
                     </div>
                 </div>
             </div>
+        <?php
+    }
+
+    /**
+     * The name of a setting as its tab shows it, for the report of the migration (R2)
+     *
+     * The labels are those of the row of each field, so they come translated.
+     * A path deeper than any listed takes the label of the nearest one above
+     * it; a path that is not listed is shown as it is.
+     *
+     * @since 3.1.0
+     *
+     * @param string $path Dotted path, as Vigilante_Settings::changed_paths() gives it.
+     * @return string
+     */
+    private function setting_label( $path ) {
+        $labels = array(
+            'activity_log.excluded_ips' => __( 'Exclusions', 'vigilante' ),
+            'activity_log.excluded_users' => __( 'Exclusions', 'vigilante' ),
+            'activity_log.log_comments' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.log_failed_logins' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.log_file_changes' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.log_logins' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.log_media' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.log_option_changes' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.log_plugin_changes' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.log_post_changes' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.log_theme_changes' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.log_user_changes' => __( 'Events to Log', 'vigilante' ),
+            'activity_log.max_entries' => __( 'Retention', 'vigilante' ),
+            'activity_log.retention_days' => __( 'Retention', 'vigilante' ),
+            'activity_log.tracked_options' => __( 'Option Tracking', 'vigilante' ),
+            'audit_alerts.cooldown_minutes' => __( 'Thresholds per category', 'vigilante' ),
+            'audit_alerts.immediate.enabled' => __( 'Immediate alerts', 'vigilante' ),
+            'audit_alerts.immediate.min_severity' => __( 'Alert on severity', 'vigilante' ),
+            'audit_alerts.threshold.enabled' => __( 'Threshold alerts', 'vigilante' ),
+            'audit_alerts.threshold.window' => __( 'Time window', 'vigilante' ),
+            'email.additional_recipients' => __( 'Additional Recipients', 'vigilante' ),
+            'email.send_deactivation_email' => __( 'Plugin Deactivation', 'vigilante' ),
+            'email.send_to_admin_email' => __( 'WordPress Admin Email', 'vigilante' ),
+            'file_integrity.auto_scan' => __( 'Automatic Scans', 'vigilante' ),
+            'file_integrity.check_closed_plugins' => __( 'Scan Scope', 'vigilante' ),
+            'file_integrity.excluded_extensions' => __( 'Excluded Extensions', 'vigilante' ),
+            'file_integrity.excluded_paths' => __( 'Excluded Paths', 'vigilante' ),
+            'file_integrity.instant_alert' => __( 'Instant Alert', 'vigilante' ),
+            'file_integrity.notify_level' => __( 'Email Notifications', 'vigilante' ),
+            'file_integrity.scan_core' => __( 'Scan Scope', 'vigilante' ),
+            'file_integrity.scan_critical_config' => __( 'Scan Scope', 'vigilante' ),
+            'file_integrity.scan_frequency' => __( 'Scan Frequency', 'vigilante' ),
+            'file_integrity.scan_plugins' => __( 'Scan Scope', 'vigilante' ),
+            'file_integrity.scan_themes' => __( 'Scan Scope', 'vigilante' ),
+            'file_integrity.scan_uploads' => __( 'Scan Scope', 'vigilante' ),
+            'firewall.block_bad_bots' => __( 'Block Bad Bots', 'vigilante' ),
+            'firewall.block_bad_query_strings' => __( 'Block Bad Query Strings', 'vigilante' ),
+            'firewall.block_directory_traversal' => __( 'Directory Traversal Protection', 'vigilante' ),
+            'firewall.block_file_inclusion' => __( 'File Inclusion Protection', 'vigilante' ),
+            'firewall.block_sql_injection' => __( 'SQL Injection Protection', 'vigilante' ),
+            'firewall.block_xss_attacks' => __( 'XSS Protection', 'vigilante' ),
+            'firewall.disable_directory_browsing' => __( 'Directory Browsing', 'vigilante' ),
+            'firewall.ip_blacklist' => __( 'IP Blacklist', 'vigilante' ),
+            'firewall.ip_whitelist' => __( 'IP Whitelist', 'vigilante' ),
+            'firewall.limit_http_methods' => __( 'Limit HTTP Methods', 'vigilante' ),
+            'firewall.protect_sensitive_files' => __( 'Sensitive Files', 'vigilante' ),
+            'firewall.protect_upgrade_folders' => __( 'Update Folders', 'vigilante' ),
+            'firewall.protect_uploads_php' => __( 'PHP in Uploads', 'vigilante' ),
+            'firewall.protect_wp_config' => __( 'Protect wp-config.php', 'vigilante' ),
+            'firewall.protect_wp_includes' => __( 'Protect wp-includes', 'vigilante' ),
+            'firewall.rate_limiting.block_duration' => __( 'Block Duration (seconds)', 'vigilante' ),
+            'firewall.rate_limiting.enabled' => __( 'Enable Rate Limiting', 'vigilante' ),
+            'firewall.rate_limiting.max_block_duration' => __( 'Maximum Block Duration', 'vigilante' ),
+            'firewall.rate_limiting.progressive' => __( 'Progressive Blocking', 'vigilante' ),
+            'firewall.rate_limiting.requests_per_minute' => __( 'Requests per Minute', 'vigilante' ),
+            'firewall.trusted_proxies' => __( 'Trusted proxy IPs', 'vigilante' ),
+            'firewall.trusted_proxy_header' => __( 'Visitor IP detection', 'vigilante' ),
+            'firewall.ua_blacklist' => __( 'User-Agent Blacklist', 'vigilante' ),
+            'firewall.ua_whitelist' => __( 'User-Agents not treated as bots', 'vigilante' ),
+            'login_security.custom_login_url' => __( 'Login URL Slug', 'vigilante' ),
+            // Per-site keys with no field on any screen, named for the import
+            // answer (G7) instead of by their path.
+            'login_security.ip_whitelist' => __( 'Login IP Whitelist', 'vigilante' ),
+            'login_security.disable_application_passwords' => __( 'Disable Application Passwords', 'vigilante' ),
+            'login_security.hide_login_errors' => __( 'Hide Login Errors', 'vigilante' ),
+            'login_security.lockout_duration' => __( 'Lockout Duration', 'vigilante' ),
+            'login_security.lockout_increment' => __( 'Progressive Lockout', 'vigilante' ),
+            'login_security.max_attempts' => __( 'Max Login Attempts', 'vigilante' ),
+            'login_security.notify_on_admin_login' => __( 'Notify on Admin Login', 'vigilante' ),
+            'login_security.notify_on_lockout' => __( 'Notify on Lockout', 'vigilante' ),
+            'login_security.notify_on_login_url_change' => __( 'Notify users', 'vigilante' ),
+            'login_security.two_factor.allow_remember_device' => __( 'Remember device', 'vigilante' ),
+            'login_security.two_factor.email_from_name' => __( 'Email sender name', 'vigilante' ),
+            'login_security.two_factor.enabled' => __( 'Enable 2FA', 'vigilante' ),
+            'login_security.two_factor.enforced_roles' => __( 'Enforce for roles', 'vigilante' ),
+            'login_security.two_factor.excluded_users' => __( 'Exclude specific users', 'vigilante' ),
+            'login_security.two_factor.grace_period_days' => __( 'Grace period', 'vigilante' ),
+            'login_security.two_factor.method' => __( 'Verification method', 'vigilante' ),
+            'login_security.two_factor.notify_on_enable' => __( 'Notify on enable', 'vigilante' ),
+            'rest_api_security.block_user_enumeration' => __( 'Block User Enumeration', 'vigilante' ),
+            'rest_api_security.disable_jsonp' => __( 'Disable JSONP', 'vigilante' ),
+            'rest_api_security.mode' => __( 'Access Mode', 'vigilante' ),
+            'security_headers.cross_origin_policies.embedder_policy' => __( 'Cross-Origin-Embedder-Policy (COEP)', 'vigilante' ),
+            'security_headers.cross_origin_policies.opener_policy' => __( 'Cross-Origin-Opener-Policy (COOP)', 'vigilante' ),
+            'security_headers.cross_origin_policies.resource_policy' => __( 'Cross-Origin-Resource-Policy (CORP)', 'vigilante' ),
+            'security_headers.csp.enabled' => __( 'Enable CSP', 'vigilante' ),
+            'security_headers.csp.report_uri' => __( 'CSP Report URI', 'vigilante' ),
+            'security_headers.csp.report_only' => __( 'Report Only Mode', 'vigilante' ),
+            'security_headers.fix_mixed_content' => __( 'Fix Mixed Content', 'vigilante' ),
+            'security_headers.force_https' => __( 'Rewrite Site Address on Activation', 'vigilante' ),
+            'security_headers.hide_server_signature' => __( 'Server Signature', 'vigilante' ),
+            'security_headers.hsts.enabled' => __( 'Enable HSTS', 'vigilante' ),
+            'security_headers.hsts.include_subdomains' => __( 'Include Subdomains', 'vigilante' ),
+            'security_headers.hsts.max_age' => __( 'Max Age', 'vigilante' ),
+            'security_headers.redirect_http_to_https' => __( 'Redirect HTTP to HTTPS', 'vigilante' ),
+            'security_headers.referrer_policy' => __( 'Referrer-Policy', 'vigilante' ),
+            'security_headers.remove_fingerprinting_headers' => __( 'Remove Fingerprinting Headers', 'vigilante' ),
+            'security_headers.upgrade_insecure_requests' => __( 'Upgrade Insecure Requests', 'vigilante' ),
+            'security_headers.x_content_type_options' => __( 'X-Content-Type-Options', 'vigilante' ),
+            'security_headers.x_frame_options' => __( 'X-Frame-Options', 'vigilante' ),
+            'user_security.admin_monitoring.alert_admin_email_change' => __( 'Admin Email Change Alert', 'vigilante' ),
+            'user_security.admin_monitoring.alert_admin_password_change' => __( 'Admin Password Change Alert', 'vigilante' ),
+            'user_security.admin_monitoring.alert_new_admin' => __( 'New Administrator Alert', 'vigilante' ),
+            'user_security.admin_monitoring.alert_permission_elevation' => __( 'Permission Elevation Alert', 'vigilante' ),
+            'user_security.block_author_scanning' => __( 'Block Author Scanning', 'vigilante' ),
+            'user_security.block_insecure_usernames' => __( 'Block Insecure Usernames', 'vigilante' ),
+            'user_security.email_verification.allow_resend' => __( 'Allow Resend', 'vigilante' ),
+            'user_security.email_verification.auto_delete_days' => __( 'Auto-delete Unverified', 'vigilante' ),
+            'user_security.email_verification.enabled' => __( 'Enable Email Verification', 'vigilante' ),
+            'user_security.email_verification.token_expiry_hours' => __( 'Link Expiration', 'vigilante' ),
+            'user_security.force_strong_passwords' => __( 'Enforce Strong Passwords', 'vigilante' ),
+            'user_security.min_password_length' => __( 'Minimum Password Length', 'vigilante' ),
+            'user_security.password_expiration.affected_roles' => __( 'Affected Roles', 'vigilante' ),
+            'user_security.password_expiration.enabled' => __( 'Enable Password Expiration', 'vigilante' ),
+            'user_security.password_expiration.excluded_users' => __( 'Exclude specific users', 'vigilante' ),
+            'user_security.password_expiration.expire_days' => __( 'Expire After', 'vigilante' ),
+            'user_security.password_expiration.password_history' => __( 'Password History', 'vigilante' ),
+            'user_security.password_expiration.send_reminder' => __( 'Email Reminder', 'vigilante' ),
+            'user_security.password_expiration.warning_days' => __( 'Warning Period', 'vigilante' ),
+            'user_security.password_policy.affected_roles' => __( 'Apply Password Rules To', 'vigilante' ),
+            'user_security.password_policy.block_common' => __( 'Password Requirements', 'vigilante' ),
+            'user_security.password_policy.block_username' => __( 'Password Requirements', 'vigilante' ),
+            'user_security.password_policy.require_lowercase' => __( 'Password Requirements', 'vigilante' ),
+            'user_security.password_policy.require_number' => __( 'Password Requirements', 'vigilante' ),
+            'user_security.password_policy.require_special' => __( 'Password Requirements', 'vigilante' ),
+            'user_security.password_policy.require_uppercase' => __( 'Password Requirements', 'vigilante' ),
+            'user_security.prevent_display_name_login_match' => __( 'Display Name Protection', 'vigilante' ),
+            'user_security.registration_approval.auto_reject_days' => __( 'Auto-reject After', 'vigilante' ),
+            'user_security.registration_approval.enabled' => __( 'Enable Registration Approval', 'vigilante' ),
+            'user_security.registration_approval.notify_admin' => __( 'Notify Admin', 'vigilante' ),
+            'user_security.session_limits.behavior' => __( 'When Limit Exceeded', 'vigilante' ),
+            'user_security.session_limits.enabled' => __( 'Enable Session Limits', 'vigilante' ),
+            'user_security.session_limits.exclude_admins' => __( 'Exclude Administrators', 'vigilante' ),
+            'user_security.session_limits.max_sessions' => __( 'Maximum Sessions', 'vigilante' ),
+            'wp_hardening.close_comments_after_days' => __( 'Close Old Comments', 'vigilante' ),
+            'wp_hardening.close_old_comments' => __( 'Close Old Comments', 'vigilante' ),
+            'wp_hardening.disable_feeds' => __( 'Disable Feeds', 'vigilante' ),
+            'wp_hardening.disable_if_no_content' => __( 'Disable If No Content', 'vigilante' ),
+            'wp_hardening.disable_pingbacks' => __( 'Disable Pingbacks', 'vigilante' ),
+            'wp_hardening.disable_trackbacks' => __( 'Disable Trackbacks', 'vigilante' ),
+            'wp_hardening.disable_wp_cron' => __( 'Disable WP Cron', 'vigilante' ),
+            'wp_hardening.disallow_file_edit' => __( 'Disable File Editor', 'vigilante' ),
+            'wp_hardening.disallow_file_mods' => __( 'Disable File Modifications', 'vigilante' ),
+            'wp_hardening.force_ssl_admin' => __( 'Force SSL Admin', 'vigilante' ),
+            'wp_hardening.honeypot_comments' => __( 'Honeypot Protection', 'vigilante' ),
+            'wp_hardening.remove_feed_version' => __( 'Remove Feed Version', 'vigilante' ),
+            'wp_hardening.remove_rest_api_link' => __( 'Remove REST API Link', 'vigilante' ),
+            'wp_hardening.remove_rsd_link' => __( 'Remove RSD Link', 'vigilante' ),
+            'wp_hardening.remove_shortlink' => __( 'Remove Shortlink', 'vigilante' ),
+            'wp_hardening.remove_wlw_manifest' => __( 'Remove WLW Manifest', 'vigilante' ),
+            'wp_hardening.remove_wp_generator' => __( 'Remove Generator', 'vigilante' ),
+            'wp_hardening.remove_wp_version_assets' => __( 'Remove version from assets', 'vigilante' ),
+            'wp_hardening.require_comment_moderation' => __( 'Require Moderation', 'vigilante' ),
+            'wp_hardening.wp_debug' => __( 'Hide PHP errors from visitors', 'vigilante' ),
+            'wp_hardening.xmlrpc_mode' => __( 'XML-RPC access', 'vigilante' ),
+        );
+
+        $labels['audit_alerts.threshold.categories'] = __( 'Thresholds per category', 'vigilante' );
+        $labels['security_analyzer']                 = __( 'Automatic weekly scan', 'vigilante' );
+
+        $parts = explode( '.', (string) $path );
+
+        // A module switch, named as its switch is (G12).
+        $modules = $this->settings ? $this->settings->get_module_labels() : array();
+        if ( 'modules' === $parts[0] && isset( $parts[1], $modules[ $parts[1] ] ) ) {
+            /* translators: %s: Security module name, for example Firewall. */
+            return sprintf( __( 'Enable %s', 'vigilante' ), $modules[ $parts[1] ] );
+        }
+
+        $section = $parts[0];
+        while ( $parts ) {
+            $key = implode( '.', $parts );
+            if ( isset( $labels[ $key ] ) ) {
+                return $labels[ $key ];
+            }
+            array_pop( $parts );
+        }
+
+        // A setting with no field of its own on any screen: the name of its
+        // module or section, which the link of the report opens.
+        $sections = array(
+            'audit_alerts' => __( 'Audit Alerts', 'vigilante' ),
+            'advanced'     => __( 'Settings & Tools', 'vigilante' ),
+            'backup'       => __( 'Settings & Tools', 'vigilante' ),
+            'email'        => __( 'Settings & Tools', 'vigilante' ),
+        );
+        if ( isset( $modules[ $section ] ) ) {
+            return $modules[ $section ];
+        }
+        if ( isset( $sections[ $section ] ) ) {
+            return $sections[ $section ];
+        }
+
+        return (string) $path;
+    }
+
+    /**
+     * User meta with the date of the migration whose report this user dismissed
+     *
+     * @since 3.1.0
+     */
+    const REPORT_DISMISSED_META = 'vigilante_migration_report_dismissed';
+
+    /**
+     * What the report of the migration has to say, or null when it is not shown
+     *
+     * Only to network administrators, after a migration that finished, until
+     * each of them dismisses it (R2 of the 3.1.0 sketches, 5.4 of the plan).
+     *
+     * @since 3.1.0
+     *
+     * @return array|null
+     */
+    private function migration_report_data( $even_dismissed = false ) {
+        if ( ! is_multisite() || ! Vigilante_Settings::network_config_active() || ! Vigilante_Settings::owns_shared_files() || ! current_user_can( 'manage_network_options' ) ) {
+            return null;
+        }
+
+        $state = Vigilante_Network_Config::get_state();
+
+        if ( 'done' !== ( $state['status'] ?? '' ) || empty( $state['finished'] ) ) {
+            return null;
+        }
+
+        if ( ! $even_dismissed && (int) get_user_meta( get_current_user_id(), self::REPORT_DISMISSED_META, true ) >= (int) $state['finished'] ) {
+            return null;
+        }
+
+        $report   = ( isset( $state['report'] ) && is_array( $state['report'] ) ) ? $state['report'] : array();
+        $sites    = ( isset( $report['sites'] ) && is_array( $report['sites'] ) ) ? $report['sites'] : array();
+        $stricter = array();
+        $differs  = array();
+        $unsaved  = 0;
+
+        foreach ( $sites as $blog_id => $entry ) {
+            $entry_stricter = isset( $entry['stricter'] ) ? (array) $entry['stricter'] : array();
+
+            // G2: XML-RPC blocked whole only because the site never saved its
+            // settings goes in one line with its count, not in the list.
+            if ( ! empty( $entry['xmlrpc_unsaved'] ) ) {
+                ++$unsaved;
+                $entry_stricter = array_values( array_diff( $entry_stricter, array( 'wp_hardening.xmlrpc_mode' ) ) );
+            }
+
+            if ( $entry_stricter ) {
+                $stricter[ (int) $blog_id ] = $entry_stricter;
+            }
+            if ( ! empty( $entry['differs'] ) ) {
+                $differs[ (int) $blog_id ] = (array) $entry['differs'];
+            }
+        }
+
+        $two_factor_sites = ( isset( $report['two_factor'] ) && is_array( $report['two_factor'] ) ) ? array_map( 'intval', array_keys( $report['two_factor'] ) ) : array();
+
+        $https = ( isset( $state['https'] ) && is_array( $state['https'] ) ) ? array_sum( array_map( 'intval', $state['https'] ) ) : 0;
+
+        return array(
+            'state'       => $state,
+            'stricter'    => $stricter,
+            'differs'     => $differs,
+            'https'       => $https > 0,
+            'two_factor'  => ! Vigilante_Settings::network_two_factor_confirmed() && empty( $state['two_factor_all_equal'] ),
+            'two_factor_sites' => $two_factor_sites,
+            'xmlrpc_unsaved'   => $unsaved,
+            // Past REPORT_SITES_MAX the sites are counted and not listed (the
+            // first blind round of phase 5: nothing said so).
+            'more_sites'       => (int) ( $report['more_sites'] ?? 0 ),
+            'with_diffs'       => (int) ( $state['with_diffs'] ?? 0 ),
+            'stricter_sites'   => (int) ( $state['stricter_sites'] ?? 0 ),
+            // Closed when the migration ended and still closed (phase 4), with
+            // the address as it is now.
+            'login_address'    => ( ! empty( $state['login_closed'] ) && '' === Vigilante_Login_Security::network_login_open_reason() ) ? Vigilante_Login_Security::main_login_address() : '',
+        );
+    }
+
+    /**
+     * Site names and setting labels of one entry of the report
+     *
+     * @since 3.1.0
+     *
+     * @param int      $blog_id Site ID.
+     * @param string[] $paths   Dotted paths.
+     * @return string
+     */
+    private function migration_report_line( $blog_id, $paths ) {
+        $site  = get_site( $blog_id );
+        $name  = $site ? $this->network_site_name( $site ) : '#' . (int) $blog_id;
+        $links = array();
+
+        // G12: each setting links to the network tab where it is changed.
+        foreach ( (array) $paths as $path ) {
+            $label = $this->setting_label( $path );
+            if ( isset( $links[ $label ] ) ) {
+                continue;
+            }
+            $links[ $label ] = '<a href="' . esc_url( $this->network_setting_url( $path ) ) . '">' . esc_html( $label ) . '</a>';
+        }
+
+        // Apart, so the translators comment below does not reach the separator.
+        $list = implode( esc_html_x( ', ', 'list separator', 'vigilante' ), $links );
+
+        /* translators: 1: site address, 2: list of settings */
+        return sprintf( esc_html__( '%1$s: %2$s', 'vigilante' ), esc_html( $name ), $list );
+    }
+
+    /**
+     * Where the network admin changes a setting of the report (G12)
+     *
+     * @since 3.1.0
+     *
+     * @param string $path Dotted path.
+     * @return string
+     */
+    private function network_setting_url( $path ) {
+        $section = strtok( (string) $path, '.' );
+        $tabs    = array(
+            'firewall'          => 'firewall',
+            'security_headers'  => 'headers',
+            'login_security'    => 'login',
+            'rest_api_security' => 'rest-api',
+            'user_security'     => 'users',
+            'wp_hardening'      => 'wp-hardening',
+            'file_integrity'    => 'file-integrity',
+            'activity_log'      => 'activity-log',
+            'audit_alerts'      => 'activity-log',
+            'email'             => 'tools',
+            'advanced'          => 'tools',
+            'backup'            => 'tools',
+        );
+
+        if ( 'modules' === $section ) {
+            return network_admin_url( 'admin.php?page=vigilante&tab=network-sites#vigilante-section-network-modules' );
+        }
+
+        if ( 'security_analyzer' === $section ) {
+            return network_admin_url( 'admin.php?page=vigilante&tab=network-sites#vigilante-section-network-weekly' );
+        }
+
+        return network_admin_url( 'admin.php?page=vigilante&tab=' . ( $tabs[ $section ] ?? 'network-sites' ) );
+    }
+
+    /**
+     * The report of the migration, above Network sites (R2)
+     *
+     * @since 3.1.0
+     */
+    private function render_migration_report() {
+        // G11: Settings & Tools links here to show it again after it was
+        // dismissed. Only what is shown changes; nothing is stored.
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display flag only.
+        $data = $this->migration_report_data( isset( $_GET['vigilante_report'] ) );
+
+        if ( null === $data ) {
+            return;
+        }
+
+        $differ_settings = 0;
+        foreach ( $data['differs'] as $paths ) {
+            $differ_settings += count( array_unique( array_map( array( $this, 'setting_label' ), $paths ) ) );
+        }
+        $ignored = Vigilante_Network_Config::dropped_ignores_line( $data['state'] );
+        ?>
+        <div class="notice notice-warning inline vigilante-migration-report">
+            <p class="vigilante-migration-report-title"><strong><?php esc_html_e( 'Vigilant now uses one configuration for the whole network', 'vigilante' ); ?></strong></p>
+            <p>
+                <?php esc_html_e( 'It was taken from the main site. Each site keeps its own IP and User-Agent lists, who receives its alerts and its login URL.', 'vigilante' ); ?>
+                <?php if ( $data['https'] ) : ?>
+                    <?php esc_html_e( 'Redirect HTTP to HTTPS and Fix Mixed Content are on for the network because some site had them on: they only act on sites already served over HTTPS.', 'vigilante' ); ?>
+                <?php endif; ?>
+            </p>
+            <?php if ( $data['stricter'] ) : ?>
+                <?php
+                // Folded, with the count as what there is to review: on a large
+                // network the list of sites filled the screen (Fernando, 19 Nov
+                // 2026, on the first review in a browser). Only the list folds.
+                ?>
+                <details class="vigilante-migration-report-fold">
+                    <summary>
+                        <?php
+                        printf(
+                            /* translators: %s: number of sites */
+                            esc_html( _n( 'On %s site these settings were stricter than on the main site and no longer apply:', 'On %s sites these settings were stricter than on the main site and no longer apply:', count( $data['stricter'] ), 'vigilante' ) ),
+                            esc_html( number_format_i18n( count( $data['stricter'] ) ) )
+                        );
+                        ?>
+                    </summary>
+                    <ul class="vigilante-migration-report-list">
+                        <?php foreach ( $data['stricter'] as $blog_id => $paths ) : ?>
+                            <li><?php echo wp_kses( $this->migration_report_line( $blog_id, $paths ), array( 'a' => array( 'href' => array() ) ) ); ?></li>
+                        <?php endforeach; ?>
+                    </ul>
+                </details>
+            <?php endif; ?>
+            <?php if ( $data['differs'] ) : ?>
+                <details class="vigilante-migration-report-fold">
+                    <summary>
+                        <?php
+                        printf(
+                            /* translators: 1: number of settings, 2: number of sites */
+                            esc_html__( 'Another %1$s settings on %2$s sites were different without being stricter', 'vigilante' ),
+                            esc_html( number_format_i18n( $differ_settings ) ),
+                            esc_html( number_format_i18n( count( $data['differs'] ) ) )
+                        );
+                        ?>
+                    </summary>
+                    <ul class="vigilante-migration-report-list">
+                        <?php foreach ( $data['differs'] as $blog_id => $paths ) : ?>
+                            <li><?php echo wp_kses( $this->migration_report_line( $blog_id, $paths ), array( 'a' => array( 'href' => array() ) ) ); ?></li>
+                        <?php endforeach; ?>
+                    </ul>
+                </details>
+            <?php endif; ?>
+            <?php if ( $data['more_sites'] > 0 ) : ?>
+                <p>
+                    <?php
+                    printf(
+                        /* translators: 1: number of sites listed, 2: number of sites with different settings, 3: how many of them were stricter */
+                        esc_html__( 'The lists show the first %1$s sites. In all, %2$s sites had settings different from the main site, %3$s of them stricter.', 'vigilante' ),
+                        esc_html( number_format_i18n( Vigilante_Network_Config::REPORT_SITES_MAX ) ),
+                        esc_html( number_format_i18n( max( $data['with_diffs'], Vigilante_Network_Config::REPORT_SITES_MAX + $data['more_sites'] ) ) ),
+                        esc_html( number_format_i18n( $data['stricter_sites'] ) )
+                    );
+                    ?>
+                </p>
+            <?php endif; ?>
+            <?php if ( $data['xmlrpc_unsaved'] ) : ?>
+                <p>
+                    <?php
+                    printf(
+                        /* translators: %s: number of sites */
+                        esc_html( _n( 'On %s site that never saved its settings, XML-RPC was blocked entirely only because of that, not because anyone chose it. The network now takes the main site\'s choice.', 'On %s sites that never saved their settings, XML-RPC was blocked entirely only because of that, not because anyone chose it. The network now takes the main site\'s choice.', $data['xmlrpc_unsaved'], 'vigilante' ) ),
+                        esc_html( number_format_i18n( $data['xmlrpc_unsaved'] ) )
+                    );
+                    ?>
+                </p>
+            <?php endif; ?>
+            <?php if ( $data['two_factor'] ) : ?>
+                <p><?php esc_html_e( 'Two-factor authentication: until you confirm the network policy, what each site asked for keeps applying, as until now.', 'vigilante' ); ?></p>
+                <?php if ( $data['two_factor_sites'] ) : ?>
+                <p>
+                    <?php
+                    $vg_tf_names = array();
+                    foreach ( $data['two_factor_sites'] as $vg_tf_id ) {
+                        $vg_tf_site    = get_site( $vg_tf_id );
+                        $vg_tf_names[] = $vg_tf_site ? $this->network_site_name( $vg_tf_site ) : '#' . $vg_tf_id;
+                    }
+                    printf(
+                        /* translators: %s: list of site addresses */
+                        esc_html__( 'Sites that asked for more than the main site: %s.', 'vigilante' ),
+                        esc_html( implode( _x( ', ', 'list separator', 'vigilante' ), $vg_tf_names ) )
+                    );
+                    if ( count( $data['two_factor_sites'] ) >= Vigilante_Network_Config::REPORT_SITES_MAX ) {
+                        echo ' ';
+                        printf(
+                            /* translators: %s: number of sites listed */
+                            esc_html__( 'Only the first %s are listed.', 'vigilante' ),
+                            esc_html( number_format_i18n( Vigilante_Network_Config::REPORT_SITES_MAX ) )
+                        );
+                    }
+                    ?>
+                </p>
+                <?php endif; ?>
+            <?php endif; ?>
+            <?php if ( '' !== $ignored ) : ?>
+                <p><?php echo esc_html( $ignored ); ?></p>
+            <?php endif; ?>
+            <?php if ( '' !== $data['login_address'] ) : ?>
+                <p class="vigilante-migration-report-login">
+                    <?php
+                    printf(
+                        /* translators: %s: the custom login URL of the main site */
+                        esc_html__( 'The login screen of the subsites that share the main site\'s domain is closed: visitors who are not signed in get a 404 page there, and everyone signs in on the main site, at %s. If anyone signed in on a subsite\'s own login screen, let them know.', 'vigilante' ),
+                        '<code>' . esc_html( $data['login_address'] ) . '</code>'
+                    );
+                    ?>
+                </p>
+            <?php endif; ?>
+            <p class="vigilante-migration-report-actions">
+                <a class="button" href="<?php echo esc_url( network_admin_url( 'admin.php?page=vigilante&tab=firewall' ) ); ?>"><?php esc_html_e( 'Review network settings', 'vigilante' ); ?></a>
+                <?php if ( $data['two_factor'] ) : ?>
+                    <button type="button" class="button button-primary vigilante-confirm-network-2fa"><?php esc_html_e( 'Confirm network two-factor policy', 'vigilante' ); ?></button>
+                <?php endif; ?>
+                <button type="button" class="button-link vigilante-dismiss-migration-report"><?php esc_html_e( 'Dismiss this report', 'vigilante' ); ?></button>
+            </p>
         </div>
+        <?php
+    }
+
+    /**
+     * The report of the migration, in short, on the dashboard of the network admin (R2)
+     *
+     * @since 3.1.0
+     */
+    public function show_network_dashboard_report() {
+        $screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+
+        if ( ! $screen || 'dashboard-network' !== $screen->id ) {
+            return;
+        }
+
+        $data = $this->migration_report_data();
+
+        if ( null === $data ) {
+            return;
+        }
+
+        if ( ! wp_script_is( 'jquery', 'enqueued' ) ) {
+            wp_enqueue_script( 'jquery' );
+        }
+        ?>
+        <div class="notice notice-warning vigilante-migration-report vigilante-migration-report--short">
+            <p><strong><?php esc_html_e( 'Vigilant now uses one configuration for the whole network', 'vigilante' ); ?></strong></p>
+            <?php if ( $data['stricter'] && $data['two_factor'] ) : ?>
+            <p>
+                <?php
+                printf(
+                    /* translators: %s: number of sites */
+                    esc_html( _n( 'On %s site some stricter settings no longer apply, and two-factor authentication is waiting for you to confirm the network policy.', 'On %s sites some stricter settings no longer apply, and two-factor authentication is waiting for you to confirm the network policy.', count( $data['stricter'] ), 'vigilante' ) ),
+                    esc_html( number_format_i18n( count( $data['stricter'] ) ) )
+                );
+                ?>
+            </p>
+            <?php elseif ( $data['stricter'] ) : // G4: only one of the two. ?>
+            <p>
+                <?php
+                printf(
+                    /* translators: %s: number of sites */
+                    esc_html( _n( 'On %s site some stricter settings no longer apply.', 'On %s sites some stricter settings no longer apply.', count( $data['stricter'] ), 'vigilante' ) ),
+                    esc_html( number_format_i18n( count( $data['stricter'] ) ) )
+                );
+                ?>
+            </p>
+            <?php elseif ( $data['two_factor'] ) : ?>
+            <p><?php esc_html_e( 'Two-factor authentication is waiting for you to confirm the network policy.', 'vigilante' ); ?></p>
+            <?php endif; ?>
+            <p>
+                <a href="<?php echo esc_url( network_admin_url( 'admin.php?page=vigilante' ) ); ?>"><?php esc_html_e( 'See the report', 'vigilante' ); ?></a>
+                &nbsp;&middot;&nbsp;
+                <a href="<?php echo esc_url( wp_nonce_url( network_admin_url( 'admin-post.php?action=vigilante_dismiss_migration_report' ), 'vigilante_dismiss_migration_report' ) ); ?>"><?php esc_html_e( 'Dismiss this notice.', 'vigilante' ); ?></a>
+            </p>
+        </div>
+        <?php
+    }
+
+    /**
+     * Dismiss the report of the migration for the current user (R2)
+     *
+     * From the report itself (AJAX, with the admin nonce) and from the short
+     * notice of the network dashboard (admin-post, with its own nonce).
+     * Dismissing does not confirm the two-factor policy.
+     *
+     * @since 3.1.0
+     */
+    public function dismiss_migration_report() {
+        $ajax = wp_doing_ajax();
+
+        if ( $ajax ) {
+            check_ajax_referer( 'vigilante_admin_nonce', 'nonce' );
+        } else {
+            check_admin_referer( 'vigilante_dismiss_migration_report' );
+        }
+
+        if ( ! is_multisite() || ! current_user_can( 'manage_network_options' ) ) {
+            if ( $ajax ) {
+                wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+            }
+            wp_die( esc_html__( 'Sorry, you are not allowed to access this page.', 'vigilante' ), '', array( 'response' => 403 ) );
+        }
+
+        $state = Vigilante_Network_Config::get_state();
+        update_user_meta( get_current_user_id(), self::REPORT_DISMISSED_META, isset( $state['finished'] ) ? (int) $state['finished'] : time() );
+
+        if ( $ajax ) {
+            wp_send_json_success();
+        }
+
+        wp_safe_redirect( network_admin_url() );
+        exit;
+    }
+
+    /**
+     * AJAX: confirm the network two-factor policy from the report (R2)
+     *
+     * Vigilante_Network_Config::confirm_two_factor() checks the rights to
+     * write the network settings itself. Both calls are written out here too,
+     * for the surface inventory.
+     *
+     * @since 3.1.0
+     */
+    public function ajax_confirm_network_two_factor() {
+        check_ajax_referer( 'vigilante_admin_nonce', 'nonce' );
+
+        if ( ! is_multisite() || ! current_user_can( 'manage_network_options' ) || ! Vigilante_Settings::owns_shared_files() ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
+
+        if ( ! Vigilante_Network_Config::confirm_two_factor() ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
+
+        wp_send_json_success();
+    }
+
+    private function render_tab_dashboard() {
+        $options = $this->settings->get_all_options();
+        $presets = $this->settings->get_presets();
+        $active_preset = get_option( 'vigilante_active_preset', '' );
+
+        // Calculate security score with more factors
+        $security_score = $this->calculate_security_score( $options );
+
+        // Security Analyzer (v2.1.0) — hydrate widget with the last persisted scan, if any.
+        if ( ! class_exists( 'Vigilante_Security_Analyzer' ) ) {
+            require_once VIGILANTE_INCLUDES_DIR . 'class-security-analyzer.php';
+        }
+        $analyzer_instance       = new Vigilante_Security_Analyzer( $this->settings, $this->activity_log );
+        $analyzer_last_scan      = $analyzer_instance->get_last_scan();
+        $analyzer_history        = $analyzer_instance->get_score_history();
+        $analyzer_categories_def = Vigilante_Security_Analyzer::get_categories();
+        $analyzer_settings       = isset( $options['security_analyzer'] ) ? $options['security_analyzer'] : array();
+        ?>
+        <div class="vigilante-dashboard">
+            <?php $this->render_self_protection_strip(); ?>
+            <?php $this->render_analyzer_widget( $analyzer_last_scan, $analyzer_history, $analyzer_categories_def, $analyzer_settings ); ?>
+
+            <?php $this->render_configuration_card( $security_score, $options, $active_preset, $presets ); ?>
+
+            <?php $this->render_modules_grid( $options, 'vigilante-section-dashboard-modules' ); ?>
+
+            <?php
+            // Presets and Under Attack change network settings, so on a
+            // migrated network they are in the network admin, on Network
+            // sites below the module switches (3.4 of the 3.1.0 plan), not on
+            // a site.
+            if ( 'site' !== $this->screen_context() ) {
+                $this->render_presets_card( $presets, $active_preset );
+            }
+            ?>
+        </div>
+        <?php
+    }
+
+
+    /**
+     * The grid of module switches
+     *
+     * The Dashboard of each site, and Network sites in the network admin of a
+     * migrated network (G15 of the 3.1.0 sketches), where they are changed
+     * once the sites show them read-only.
+     *
+     * @since 3.1.0
+     *
+     * @param array  $options Whole configuration, as get_all_options() returns it.
+     * @param string $anchor  ID of the heading.
+     */
+    private function render_modules_grid( $options, $anchor ) {
+        $module_labels       = $this->settings->get_module_labels();
+        $module_descriptions = $this->settings->get_module_descriptions();
+        ?>
+        <div class="vigilante-modules-grid">
+                <h2 id="<?php echo esc_attr( $anchor ); ?>"><?php esc_html_e( 'Security Modules', 'vigilante' ); ?><?php $this->render_scope_badge( 'network' ); ?></h2>
+                <p class="description"><?php esc_html_e( 'Enable or disable security modules. Each module controls a tab with detailed settings.', 'vigilante' ); ?></p>
+                <div class="vigilante-modules-list">
+                    <?php foreach ( $options['modules'] as $module => $enabled ) :
+                        $label = isset( $module_labels[ $module ] ) ? $module_labels[ $module ] : ucwords( str_replace( '_', ' ', $module ) );
+                        $description = isset( $module_descriptions[ $module ] ) ? $module_descriptions[ $module ] : '';
+                        $vg_module_legacy = $this->legacy_shared_lock() && Vigilante_Settings::owns_shared_files() && in_array( $module, Vigilante_Settings::get_main_site_file_settings()['modules'], true );
+                        $vg_module_locked = $vg_module_legacy || $this->network_field_locked( 'modules' );
+                        ?>
+                        <div class="vigilante-module-item <?php echo $enabled ? 'enabled' : 'disabled'; ?>">
+                            <div class="vigilante-module-header">
+                                <span class="vigilante-module-status"></span>
+                                <span class="vigilante-module-name"><?php echo esc_html( $label ); ?></span>
+                                <label class="vigilante-toggle">
+                                    <?php
+                                    /* translators: %s: Security module name, for example Firewall. */
+                                    $toggle_label = sprintf( __( 'Enable %s', 'vigilante' ), $label );
+                                    ?>
+                                    <input type="checkbox"
+                                           name="modules[<?php echo esc_attr( $module ); ?>]"
+                                           value="1"
+                                           <?php checked( $enabled ); ?>
+                                           <?php disabled( $vg_module_locked ); ?>
+                                           aria-label="<?php echo esc_attr( $toggle_label ); ?>"
+                                           data-module="<?php echo esc_attr( $module ); ?>">
+                                    <span class="vigilante-toggle-slider"></span>
+                                </label>
+                            </div>
+                            <?php if ( $description ) : ?>
+                            <p class="vigilante-module-desc"><?php echo esc_html( $description ); ?></p>
+                            <?php endif; ?>
+                            <?php if ( $vg_module_legacy && 'login_security' === $module ) : ?>
+                            <p class="vigilante-module-desc"><?php echo esc_html( self::login_module_lock_note() ); ?></p>
+                            <?php elseif ( $vg_module_legacy ) : ?>
+                            <p class="vigilante-module-desc"><?php esc_html_e( 'On the main site of a network this module also writes files every site shares, so only a network administrator can switch it.', 'vigilante' ); ?></p>
+                            <?php endif; ?>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+            </div>
         <?php
     }
 
@@ -4611,8 +6808,13 @@ class Vigilante_Admin {
         ?>
 
         <!-- Notification Settings -->
+        <?php if ( 'network' === $this->screen_context() && defined( 'VIGSYNC_VERSION' ) ) : // Vigilante Network Sync, 3.6 of the 3.1.0 plan. ?>
+        <div class="notice notice-info inline vigilante-network-sync-notice">
+            <p><?php esc_html_e( 'Vigilante Network Sync is active. Vigilant now keeps one configuration for the whole network, so Network Sync no longer changes it. It can still copy the main site\'s IP and User-Agent lists to the other sites; if you do not use that, you can deactivate it.', 'vigilante' ); ?></p>
+        </div>
+        <?php endif; ?>
         <div id="vigilante-section-tools-notifications" class="vigilante-settings-section vigilante-notification-section" data-vigilante-summary="<?php echo esc_attr( $vg_notices_summary ); ?>">
-            <h2><?php esc_html_e( 'Notification settings', 'vigilante' ); ?></h2>
+            <h2><?php esc_html_e( 'Notification settings', 'vigilante' ); ?><?php $this->render_scope_badge( 'network' ); ?></h2>
             <p><?php esc_html_e( 'Configure who receives all administrative email notifications from Vigilant. Individual notifications are enabled in their respective tabs.', 'vigilante' ); ?></p>
 
             <div class="vigilante-notification-layout">
@@ -4626,7 +6828,7 @@ class Vigilante_Admin {
                                 <th scope="row"><?php esc_html_e( 'WordPress Admin Email', 'vigilante' ); ?></th>
                                 <td>
                                     <label>
-                                        <input type="checkbox" name="email[send_to_admin_email]" value="1" <?php checked( $send_to_admin ); ?>>
+                                        <input type="checkbox" name="email[send_to_admin_email]" <?php disabled( $this->network_field_locked( 'email[send_to_admin_email]' ) ); ?> value="1" <?php checked( $send_to_admin ); ?>>
                                         <?php
                                         printf(
                                             /* translators: %s: Admin email address */
@@ -4637,18 +6839,20 @@ class Vigilante_Admin {
                                     </label>
                                 </td>
                             </tr>
+                            <?php if ( 'network' !== $this->screen_context() ) : ?>
                             <tr>
-                                <th scope="row"><label for="vigilante-f-email-additional-recipients"><?php esc_html_e( 'Additional Recipients', 'vigilante' ); ?></label></th>
+                                <th scope="row"><label for="vigilante-f-email-additional-recipients"><?php esc_html_e( 'Additional Recipients', 'vigilante' ); ?></label><?php $this->render_scope_badge( 'site' ); ?></th>
                                 <td>
-                                    <textarea id="vigilante-f-email-additional-recipients" name="email[additional_recipients]" rows="3" class="large-text code" placeholder="maintenance@example.com&#10;security@example.com"><?php echo esc_textarea( $additional ); ?></textarea>
+                                    <textarea id="vigilante-f-email-additional-recipients" name="email[additional_recipients]" <?php disabled( $this->network_field_locked( 'email[additional_recipients]' ) ); ?> rows="3" class="large-text code" placeholder="maintenance@example.com&#10;security@example.com"><?php echo esc_textarea( $additional ); ?></textarea>
                                     <p class="description"><?php esc_html_e( 'One email per line.', 'vigilante' ); ?></p>
                                 </td>
                             </tr>
+                            <?php endif; ?>
                             <tr>
                                 <th scope="row"><?php esc_html_e( 'Plugin Deactivation', 'vigilante' ); ?></th>
                                 <td>
                                     <label>
-                                        <input type="checkbox" name="email[send_deactivation_email]" value="1" <?php checked( ! empty( $email_options['send_deactivation_email'] ) ); ?>>
+                                        <input type="checkbox" name="email[send_deactivation_email]" <?php disabled( $this->network_field_locked( 'email[send_deactivation_email]' ) ); ?> value="1" <?php checked( ! empty( $email_options['send_deactivation_email'] ) ); ?>>
                                         <?php esc_html_e( 'Send email when Vigilant is deactivated', 'vigilante' ); ?>
                                     </label>
                                 </td>
@@ -4656,8 +6860,8 @@ class Vigilante_Admin {
                         </table>
 
                         <p class="submit vigilante-notification-submit">
-                            <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                                <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
+                            <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php echo esc_attr( $this->save_button_label() ); ?>">
+                                <?php echo esc_html( $this->save_button_label() ); ?>
                             </button>
                             <button type="button" class="button vigilante-test-email-btn" data-original-text="<?php esc_attr_e( 'Send test email', 'vigilante' ); ?>">
                                 <?php esc_html_e( 'Send test email', 'vigilante' ); ?>
@@ -4713,6 +6917,27 @@ class Vigilante_Admin {
             </div>
         </div>
 
+        <?php if ( 'network' === $this->screen_context() ) : ?>
+        <div id="vigilante-section-tools-network" class="vigilante-settings-section">
+            <h2><?php esc_html_e( 'Site administrators', 'vigilante' ); ?><?php $this->render_scope_badge( 'network' ); ?></h2>
+            <form class="vigilante-settings-form" data-section="network_admin">
+                <table class="form-table">
+                    <tr>
+                        <th scope="row"><?php esc_html_e( 'Hide Vigilant', 'vigilante' ); ?></th>
+                        <td>
+                            <label>
+                                <input type="checkbox" name="network_admin[hide_from_site_admins]" value="1" <?php checked( ! empty( $this->settings->get_section( 'network_admin' )['hide_from_site_admins'] ) ); ?>>
+                                <?php esc_html_e( 'Hide Vigilant from site administrators', 'vigilante' ); ?>
+                            </label>
+                            <p class="description"><?php esc_html_e( 'They will not see the Vigilant menu or be able to open its pages. Network administrators still see it on every site and manage that site\'s own settings there.', 'vigilante' ); ?></p>
+                        </td>
+                    </tr>
+                </table>
+                <?php $this->render_form_buttons( 'network_admin' ); ?>
+            </form>
+        </div>
+        <?php endif; ?>
+
         <div class="vigilante-settings-section vigilante-tools-block">
         <h2 id="vigilante-section-tools-main"><?php esc_html_e( 'Tools', 'vigilante' ); ?></h2>
 
@@ -4720,7 +6945,7 @@ class Vigilante_Admin {
         // Warn that during Under Attack mode the export/import operate against
         // the temporary hardened config and any imported changes will be
         // reverted when the mode ends.
-        $ua_status = get_option( Vigilante_Under_Attack::OPTION_NAME, array() );
+        $ua_status = Vigilante_Settings::task_option_get( Vigilante_Under_Attack::OPTION_NAME, array() );
         if ( ! empty( $ua_status['active'] ) ) :
             ?>
             <div class="vigilante-ua-tools-notice-wrap">
@@ -4735,21 +6960,28 @@ class Vigilante_Admin {
         endif;
         ?>
 
+        <?php
+        $vg_migration     = 'network' === $this->screen_context() ? Vigilante_Network_Config::get_state() : array();
+        $vg_migration_row = 'done' === ( $vg_migration['status'] ?? '' ) && ! empty( $vg_migration['finished'] );
+        ?>
         <div class="vigilante-tools-grid">
             <div class="vigilante-tool-card">
                 <h3><?php esc_html_e( 'Export Settings', 'vigilante' ); ?></h3>
                 <p><?php esc_html_e( 'Download your current security settings as a JSON file.', 'vigilante' ); ?></p>
                 <button type="button" class="button vigilante-export-settings">
-                    <?php esc_html_e( 'Export Settings', 'vigilante' ); ?>
+                    <?php 'network' === $this->screen_context() ? esc_html_e( 'Export network settings', 'vigilante' ) : esc_html_e( 'Export Settings', 'vigilante' ); ?>
                 </button>
             </div>
 
             <div class="vigilante-tool-card">
                 <h3><?php esc_html_e( 'Import Settings', 'vigilante' ); ?></h3>
                 <p><?php esc_html_e( 'Import settings from a previously exported JSON file.', 'vigilante' ); ?></p>
+                <?php if ( 'network' === $this->screen_context() ) : ?>
+                <p class="description"><?php esc_html_e( 'Importing changes only the network settings. Any per-site settings in the file are ignored and listed when it finishes.', 'vigilante' ); ?></p>
+                <?php endif; ?>
                 <input type="file" id="vigilante-import-file" aria-label="<?php esc_attr_e( 'Configuration file to import', 'vigilante' ); ?>" accept=".json" style="display: none;">
                 <button type="button" class="button vigilante-import-settings">
-                    <?php esc_html_e( 'Import Settings', 'vigilante' ); ?>
+                    <?php 'network' === $this->screen_context() ? esc_html_e( 'Import network settings', 'vigilante' ) : esc_html_e( 'Import Settings', 'vigilante' ); ?>
                 </button>
             </div>
 
@@ -4761,7 +6993,7 @@ class Vigilante_Admin {
                 </button>
             </div>
 
-            <div class="vigilante-tool-card">
+            <div class="vigilante-tool-card vigilante-tool-card-lower">
                 <h3><?php esc_html_e( 'Download Config Backup', 'vigilante' ); ?></h3>
                 <p><?php esc_html_e( 'Download a ZIP backup of your wp-config.php and .htaccess (plus robots.txt if present) before making security changes. The archive is built on the fly and sent to your browser, so nothing is left on the server.', 'vigilante' ); ?></p>
                 <?php if ( $this->shared_files_locked() ) : ?>
@@ -4775,13 +7007,41 @@ class Vigilante_Admin {
 
             <?php if ( ! $this->shared_files_locked() ) : ?>
 
-            <div class="vigilante-tool-card vigilante-tool-card-wide">
+            <div class="vigilante-tool-card vigilante-tool-card-lower">
                 <h3><?php esc_html_e( 'Database Backup', 'vigilante' ); ?></h3>
                 <p><?php esc_html_e( 'Download a backup of your database as a ZIP file. Select which tables to include.', 'vigilante' ); ?></p>
                 <button type="button" class="button vigilante-db-backup-toggle">
                     <?php esc_html_e( 'Download Database Backup', 'vigilante' ); ?>
                 </button>
+            </div>
+            <?php else : ?>
+            <div class="vigilante-tool-card vigilante-tool-card-lower">
+                <h3><?php esc_html_e( 'Database Backup', 'vigilante' ); ?></h3>
+                <p><?php esc_html_e( 'Download a backup of your database as a ZIP file. Select which tables to include.', 'vigilante' ); ?></p>
+                <p class="description"><?php esc_html_e( 'The database is shared by the whole network, so a backup taken here would carry every other site and all of the network users. The copy is taken from the main site.', 'vigilante' ); ?></p>
+            </div>
+            <?php endif; ?>
 
+        </div>
+        <?php
+        // G11: a line under the cards, not a card. As a card of its own it was a
+        // box with one line stretched to the height of the backups, empty, and
+        // the cards stay three and two everywhere (Fernando, 19 Nov 2026).
+        if ( $vg_migration_row ) :
+            ?>
+        <p class="vigilante-tools-migration-line">
+            <strong><?php esc_html_e( 'Migration report', 'vigilante' ); ?></strong>
+            <?php
+            printf(
+                /* translators: %s: date of the migration */
+                esc_html__( 'What changed when the network moved to one configuration, on %s.', 'vigilante' ),
+                esc_html( wp_date( get_option( 'date_format' ), (int) $vg_migration['finished'] ) )
+            );
+            ?>
+            <a class="button button-small" href="<?php echo esc_url( network_admin_url( 'admin.php?page=vigilante&tab=network-sites&vigilante_report=1' ) ); ?>"><?php esc_html_e( 'Show the report', 'vigilante' ); ?></a>
+        </p>
+        <?php endif; ?>
+        <?php if ( ! $this->shared_files_locked() ) : ?>
                 <div class="vigilante-db-backup-panel" style="display: none;">
                     <div class="vigilante-db-tables-loading">
                         <span class="spinner is-active"></span>
@@ -4814,15 +7074,7 @@ class Vigilante_Admin {
                         </div>
                     </div>
                 </div>
-            </div>
-            <?php else : ?>
-            <div class="vigilante-tool-card vigilante-tool-card-wide">
-                <h3><?php esc_html_e( 'Database Backup', 'vigilante' ); ?></h3>
-                <p><?php esc_html_e( 'Download a backup of your database as a ZIP file. Select which tables to include.', 'vigilante' ); ?></p>
-                <p class="description"><?php esc_html_e( 'The database is shared by the whole network, so a backup taken here would carry every other site and all of the network users. The copy is taken from the main site.', 'vigilante' ); ?></p>
-            </div>
-            <?php endif; ?>
-        </div>
+        <?php endif; ?>
         </div>
         <?php
     }
@@ -4839,7 +7091,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Firewall Protection', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'PHP-based request filtering. Analyzes each request before WordPress loads.', 'vigilante' ); ?></p>
                 <div class="notice notice-info inline" style="margin:10px 0 16px;padding:8px 12px;">
                     <p style="margin:0;">
@@ -4847,7 +7099,7 @@ class Vigilante_Admin {
                     </p>
                 </div>
 
-                <?php $vg_main_locked = $this->main_site_files_locked(); ?>
+                <?php $vg_main_locked = $this->legacy_shared_lock() && Vigilante_Settings::owns_shared_files(); ?>
                 <?php if ( $vg_main_locked ) : ?>
                 <div class="notice notice-info inline" style="margin:10px 0 16px;padding:8px 12px;">
                     <p style="margin:0;"><?php esc_html_e( 'On the main site of a network, blocking bad bots and bad query strings, the visitor IP detection and the two whitelists also build the .htaccess rules every site shares, so only a network administrator can change them.', 'vigilante' ); ?></p>
@@ -4859,7 +7111,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Block Bad Query Strings', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[block_bad_query_strings]" value="1" <?php disabled( $vg_main_locked ); ?> <?php checked( ! empty( $options['block_bad_query_strings'] ) ); ?>>
+                                <input type="checkbox" name="firewall[block_bad_query_strings]" <?php disabled( $this->network_field_locked( 'firewall[block_bad_query_strings]' ) ); ?> value="1" <?php disabled( $vg_main_locked ); ?> <?php checked( ! empty( $options['block_bad_query_strings'] ) ); ?>>
                                 <?php esc_html_e( 'Block malicious query string patterns', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -4868,7 +7120,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'SQL Injection Protection', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[block_sql_injection]" value="1" <?php checked( ! empty( $options['block_sql_injection'] ) ); ?>>
+                                <input type="checkbox" name="firewall[block_sql_injection]" <?php disabled( $this->network_field_locked( 'firewall[block_sql_injection]' ) ); ?> value="1" <?php checked( ! empty( $options['block_sql_injection'] ) ); ?>>
                                 <?php esc_html_e( 'Block SQL injection attempts', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -4877,7 +7129,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'XSS Protection', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[block_xss_attacks]" value="1" <?php checked( ! empty( $options['block_xss_attacks'] ) ); ?>>
+                                <input type="checkbox" name="firewall[block_xss_attacks]" <?php disabled( $this->network_field_locked( 'firewall[block_xss_attacks]' ) ); ?> value="1" <?php checked( ! empty( $options['block_xss_attacks'] ) ); ?>>
                                 <?php esc_html_e( 'Block cross-site scripting attacks', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -4886,7 +7138,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'File Inclusion Protection', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[block_file_inclusion]" value="1" <?php checked( ! empty( $options['block_file_inclusion'] ) ); ?>>
+                                <input type="checkbox" name="firewall[block_file_inclusion]" <?php disabled( $this->network_field_locked( 'firewall[block_file_inclusion]' ) ); ?> value="1" <?php checked( ! empty( $options['block_file_inclusion'] ) ); ?>>
                                 <?php esc_html_e( 'Block local/remote file inclusion attempts', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -4895,7 +7147,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Directory Traversal Protection', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[block_directory_traversal]" value="1" <?php checked( ! empty( $options['block_directory_traversal'] ) ); ?>>
+                                <input type="checkbox" name="firewall[block_directory_traversal]" <?php disabled( $this->network_field_locked( 'firewall[block_directory_traversal]' ) ); ?> value="1" <?php checked( ! empty( $options['block_directory_traversal'] ) ); ?>>
                                 <?php esc_html_e( 'Block path traversal attempts', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -4904,7 +7156,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Block Bad Bots', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[block_bad_bots]" value="1" <?php disabled( $vg_main_locked ); ?> <?php checked( ! empty( $options['block_bad_bots'] ) ); ?>>
+                                <input type="checkbox" name="firewall[block_bad_bots]" <?php disabled( $this->network_field_locked( 'firewall[block_bad_bots]' ) ); ?> value="1" <?php disabled( $vg_main_locked ); ?> <?php checked( ! empty( $options['block_bad_bots'] ) ); ?>>
                                 <?php esc_html_e( 'Block known malicious bots and scanners', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'The list also stops SEO crawlers such as Ahrefs, Semrush, Majestic and Screaming Frog, and command line clients such as curl, wget and python-requests. To let one of them through, add its name to User-Agents not treated as bots, below. On Apache part of the list is applied in .htaccess, before WordPress loads, so those requests get a 403 and do not appear in the Security Audit.', 'vigilante' ); ?></p>
@@ -4918,7 +7170,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Enable Rate Limiting', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[rate_limiting][enabled]" value="1" <?php checked( ! empty( $options['rate_limiting']['enabled'] ) ); ?>>
+                                <input type="checkbox" name="firewall[rate_limiting][enabled]" <?php disabled( $this->network_field_locked( 'firewall[rate_limiting][enabled]' ) ); ?> value="1" <?php checked( ! empty( $options['rate_limiting']['enabled'] ) ); ?>>
                                 <?php esc_html_e( 'Limit requests per IP address', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -4926,7 +7178,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-firewall-rate-limiting-requests-per-minute"><?php esc_html_e( 'Requests per Minute', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-firewall-rate-limiting-requests-per-minute" type="number" name="firewall[rate_limiting][requests_per_minute]" value="<?php echo esc_attr( $options['rate_limiting']['requests_per_minute'] ?? 120 ); ?>" min="10" max="500" class="small-text">
+                            <input id="vigilante-f-firewall-rate-limiting-requests-per-minute" type="number" name="firewall[rate_limiting][requests_per_minute]" <?php disabled( $this->network_field_locked( 'firewall[rate_limiting][requests_per_minute]' ) ); ?> value="<?php echo esc_attr( $options['rate_limiting']['requests_per_minute'] ?? 120 ); ?>" min="10" max="500" class="small-text">
                             <p class="description">
                                 <?php esc_html_e( 'Counts only PHP requests to WordPress (pages, admin-ajax, REST, login) from a single IP, not static assets like images, CSS or JS. 120/min suits most sites; sustained traffic above that from one IP is usually a bot. To allow a legitimate service, whitelist its IP instead of raising the limit.', 'vigilante' ); ?>
                             </p>
@@ -4935,14 +7187,14 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-firewall-rate-limiting-block-duration"><?php esc_html_e( 'Block Duration (seconds)', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-firewall-rate-limiting-block-duration" type="number" name="firewall[rate_limiting][block_duration]" value="<?php echo esc_attr( $options['rate_limiting']['block_duration'] ?? 300 ); ?>" min="60" max="3600" class="small-text">
+                            <input id="vigilante-f-firewall-rate-limiting-block-duration" type="number" name="firewall[rate_limiting][block_duration]" <?php disabled( $this->network_field_locked( 'firewall[rate_limiting][block_duration]' ) ); ?> value="<?php echo esc_attr( $options['rate_limiting']['block_duration'] ?? 300 ); ?>" min="60" max="3600" class="small-text">
                         </td>
                     </tr>
                     <tr>
                         <th scope="row"><?php esc_html_e( 'Progressive Blocking', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[rate_limiting][progressive]" value="1" <?php checked( ! empty( $options['rate_limiting']['progressive'] ) ); ?>>
+                                <input type="checkbox" name="firewall[rate_limiting][progressive]" <?php disabled( $this->network_field_locked( 'firewall[rate_limiting][progressive]' ) ); ?> value="1" <?php checked( ! empty( $options['rate_limiting']['progressive'] ) ); ?>>
                                 <?php esc_html_e( 'Double block duration on each repeat offense', 'vigilante' ); ?>
                             </label>
                             <p class="description">
@@ -4962,7 +7214,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-firewall-rate-limiting-max-block-duration"><?php esc_html_e( 'Maximum Block Duration', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-firewall-rate-limiting-max-block-duration" name="firewall[rate_limiting][max_block_duration]">
+                            <select id="vigilante-f-firewall-rate-limiting-max-block-duration" name="firewall[rate_limiting][max_block_duration]" <?php disabled( $this->network_field_locked( 'firewall[rate_limiting][max_block_duration]' ) ); ?>>
                                 <?php
                                 $max_options = array(
                                     3600   => __( '1 hour', 'vigilante' ),
@@ -4986,8 +7238,21 @@ class Vigilante_Admin {
 
                 <?php
                 // Currently blocked IPs from rate limiting
-                $active_blocks = Vigilante_Firewall::get_active_blocks();
-                if ( ! empty( $active_blocks ) ) :
+                // On a network the blocks are shared by every site (B146), and the
+                // addresses another site blocked are not this site's to see or lift.
+                $blocks_hidden = is_multisite() && ! current_user_can( 'manage_network_options' );
+                $active_blocks = $blocks_hidden ? array() : Vigilante_Firewall::get_active_blocks();
+                if ( $blocks_hidden ) :
+                ?>
+                <div class="vigilante-settings-section vigilante-lockout-section vigilante-network-blocks" style="margin-top:20px;">
+                    <h3><?php esc_html_e( 'Currently Blocked IPs', 'vigilante' ); ?></h3>
+                    <p class="vigilante-network-blocks-note">
+                        <span class="dashicons dashicons-info-outline" aria-hidden="true"></span>
+                        <?php echo esc_html( self::network_blocks_note( ! Vigilante_Network_Config::active_on_main_site() ) ); ?>
+                    </p>
+                </div>
+                <?php
+                elseif ( ! empty( $active_blocks ) ) :
                 ?>
                 <div class="vigilante-settings-section vigilante-lockout-section" style="margin-top:20px;">
                     <h3><?php esc_html_e( 'Currently Blocked IPs', 'vigilante' ); ?></h3>
@@ -5042,15 +7307,20 @@ class Vigilante_Admin {
                 </div>
                 <?php endif; ?>
 
-                <h3><?php esc_html_e( 'IP Lists', 'vigilante' ); ?></h3>
+                <h3><?php esc_html_e( 'IP Lists', 'vigilante' ); ?><?php $this->render_scope_badge( 'site' ); ?></h3>
                 <?php
                 // Copy the address, and write it into the whitelist field without
                 // saving, only where it can be the administrator's own: the save
                 // of the tab still decides what is stored (3.0.14).
+                $vg_wl_locked   = $vg_main_locked || $this->network_field_locked( 'firewall[ip_whitelist]' );
+                $vg_in_network  = 'network' === $this->screen_context();
                 $vg_own_ip      = $this->database->get_client_ip();
                 $vg_own_ip_veto = Vigilante_IP_Utils::whitelist_offer_blocker_for_request();
                 $vg_own_ip_in   = '' === $vg_own_ip_veto && Vigilante_IP_Utils::in_list( $vg_own_ip, $options['ip_whitelist'] ?? array() );
                 ?>
+                <?php if ( $vg_in_network ) : ?>
+                <p><?php esc_html_e( 'Each site keeps its own IP and User-Agent lists, and they are edited on that site\'s Firewall tab. The server rules in .htaccess are shared by the whole network and use the main site\'s whitelists.', 'vigilante' ); ?></p>
+                <?php else : ?>
                 <p class="description vigilante-own-ip">
                     <?php
                     printf(
@@ -5065,7 +7335,7 @@ class Vigilante_Admin {
                             <span class="screen-reader-text"><?php esc_html_e( 'Copy your IP address', 'vigilante' ); ?></span>
                         </button>
                     <?php endif; ?>
-                    <?php if ( '' === $vg_own_ip_veto && ! $vg_own_ip_in && ! $vg_main_locked ) : ?>
+                    <?php if ( '' === $vg_own_ip_veto && ! $vg_own_ip_in && ! $vg_wl_locked ) : ?>
                         <button type="button" class="vigilante-icon-button vigilante-add-own-ip" data-ip="<?php echo esc_attr( $vg_own_ip ); ?>" title="<?php esc_attr_e( 'Add your IP address to the IP Whitelist', 'vigilante' ); ?>">
                             <span class="dashicons dashicons-plus-alt2" aria-hidden="true"></span>
                             <span class="screen-reader-text"><?php esc_html_e( 'Add your IP address to the IP Whitelist', 'vigilante' ); ?></span>
@@ -5073,7 +7343,7 @@ class Vigilante_Admin {
                     <?php endif; ?>
                     <span class="vigilante-own-ip-feedback" role="status" aria-live="polite"></span>
                 </p>
-                <?php if ( ! $vg_main_locked ) : ?>
+                <?php if ( ! $vg_wl_locked ) : ?>
                     <?php if ( $vg_own_ip_in ) : ?>
                         <p class="description"><?php esc_html_e( 'Your IP address is already covered by the IP Whitelist.', 'vigilante' ); ?></p>
                     <?php elseif ( in_array( $vg_own_ip_veto, array( 'private', 'own_site' ), true ) ) : ?>
@@ -5082,12 +7352,13 @@ class Vigilante_Admin {
                         <p class="description"><?php esc_html_e( 'This address may belong to a proxy, a CDN or a load balancer in front of the site rather than to you, so it is not offered for the IP Whitelist: listed, it would let everybody who comes through it skip the firewall.', 'vigilante' ); ?></p>
                     <?php endif; ?>
                 <?php endif; ?>
+                <?php endif; ?>
                 <table class="form-table">
                     <tr>
-                        <th scope="row"><label for="vigilante-f-firewall-trusted-proxy-header"><?php esc_html_e( 'Visitor IP detection', 'vigilante' ); ?></label></th>
+                        <th scope="row"><label for="vigilante-f-firewall-trusted-proxy-header"><?php esc_html_e( 'Visitor IP detection', 'vigilante' ); ?></label><?php $this->render_scope_badge( 'network' ); ?></th>
                         <td>
                             <?php $proxy_header = $options['trusted_proxy_header'] ?? ''; ?>
-                            <select id="vigilante-f-firewall-trusted-proxy-header" name="firewall[trusted_proxy_header]" <?php disabled( $vg_main_locked ); ?>>
+                            <select id="vigilante-f-firewall-trusted-proxy-header" name="firewall[trusted_proxy_header]" <?php disabled( $this->network_field_locked( 'firewall[trusted_proxy_header]' ) ); ?> <?php disabled( $vg_main_locked ); ?>>
                                 <option value="" <?php selected( $proxy_header, '' ); ?>><?php esc_html_e( 'Direct connection, only REMOTE_ADDR (recommended)', 'vigilante' ); ?></option>
                                 <option value="cf-connecting-ip" <?php selected( $proxy_header, 'cf-connecting-ip' ); ?>><?php esc_html_e( 'Behind Cloudflare (CF-Connecting-IP)', 'vigilante' ); ?></option>
                                 <option value="x-forwarded-for" <?php selected( $proxy_header, 'x-forwarded-for' ); ?>><?php esc_html_e( 'Behind a reverse proxy or load balancer (X-Forwarded-For)', 'vigilante' ); ?></option>
@@ -5099,9 +7370,9 @@ class Vigilante_Admin {
                         </td>
                     </tr>
                     <tr>
-                        <th scope="row"><label for="vigilante-f-firewall-trusted-proxies"><?php esc_html_e( 'Trusted proxy IPs', 'vigilante' ); ?></label></th>
+                        <th scope="row"><label for="vigilante-f-firewall-trusted-proxies"><?php esc_html_e( 'Trusted proxy IPs', 'vigilante' ); ?></label><?php $this->render_scope_badge( 'network' ); ?></th>
                         <td>
-                            <textarea id="vigilante-f-firewall-trusted-proxies" name="firewall[trusted_proxies]" rows="3" class="large-text code" placeholder="10.0.0.0/8&#10;192.168.1.1" <?php disabled( $vg_main_locked ); ?>><?php echo esc_textarea( implode( "\n", $options['trusted_proxies'] ?? array() ) ); ?></textarea>
+                            <textarea id="vigilante-f-firewall-trusted-proxies" name="firewall[trusted_proxies]" <?php disabled( $this->network_field_locked( 'firewall[trusted_proxies]' ) ); ?> rows="3" class="large-text code" placeholder="10.0.0.0/8&#10;192.168.1.1" <?php disabled( $vg_main_locked ); ?>><?php echo esc_textarea( implode( "\n", $options['trusted_proxies'] ?? array() ) ); ?></textarea>
                             <p class="description">
                                 <?php esc_html_e( 'Only used with a forwarded header selected above. One IP or CIDR range per line: the addresses your proxy or load balancer connects from. The forwarded header is accepted only from these. Left empty, Vigilant accepts it from your own private network, and for Cloudflare from Cloudflare\'s own ranges automatically.', 'vigilante' ); ?>
                                 <?php if ( in_array( $proxy_header, array( 'x-forwarded-for', 'x-real-ip' ), true ) && empty( $options['trusted_proxies'] ) ) : ?>
@@ -5110,12 +7381,20 @@ class Vigilante_Admin {
                             </p>
                         </td>
                     </tr>
+                    <?php if ( ! $vg_in_network ) : ?>
                     <tr>
                         <th scope="row"><label for="vigilante-f-firewall-ip-whitelist"><?php esc_html_e( 'IP Whitelist', 'vigilante' ); ?></label></th>
                         <td>
-                            <textarea id="vigilante-f-firewall-ip-whitelist" name="firewall[ip_whitelist]" <?php disabled( $vg_main_locked ); ?> rows="4" class="large-text code" placeholder="192.168.1.50&#10;192.168.1.0/24&#10;192.168.1.*"><?php echo esc_textarea( implode( "\n", $options['ip_whitelist'] ?? array() ) ); ?></textarea>
+                            <textarea id="vigilante-f-firewall-ip-whitelist" name="firewall[ip_whitelist]" <?php disabled( $this->network_field_locked( 'firewall[ip_whitelist]' ) ); ?> <?php disabled( $vg_main_locked ); ?> rows="4" class="large-text code" placeholder="192.168.1.50&#10;192.168.1.0/24&#10;192.168.1.*"><?php echo esc_textarea( implode( "\n", $options['ip_whitelist'] ?? array() ) ); ?></textarea>
                             <p class="description">
-                                <?php esc_html_e( 'One IP per line. These IPs bypass the firewall checks, and they also reach wp-admin when the login URL is hidden, so remote managers such as MainWP or ManageWP are not turned away with a 404. The hidden login form itself stays hidden for every IP, this one included.', 'vigilante' ); ?>
+                                <?php
+                                if ( is_multisite() && ! Vigilante_Settings::owns_shared_files() ) {
+                                    // On a subsite the server rules are the network's (S1, B145).
+                                    esc_html_e( 'One IP per line. On this site they skip the firewall checks that run in PHP, rate limiting included. The server rules in .htaccess, shared by the network, use the main site\'s list.', 'vigilante' );
+                                } else {
+                                    esc_html_e( 'One IP per line. These IPs bypass the firewall checks, and they also reach wp-admin when the login URL is hidden, so remote managers such as MainWP or ManageWP are not turned away with a 404. The hidden login form itself stays hidden for every IP, this one included.', 'vigilante' );
+                                }
+                                ?>
                                 <br>
                                 <?php
                                 printf(
@@ -5131,7 +7410,7 @@ class Vigilante_Admin {
                     <tr id="field-ip-blacklist">
                         <th scope="row"><label for="vigilante-f-firewall-ip-blacklist"><?php esc_html_e( 'IP Blacklist', 'vigilante' ); ?></label></th>
                         <td>
-                            <textarea id="vigilante-f-firewall-ip-blacklist" name="firewall[ip_blacklist]" rows="4" class="large-text code" placeholder="203.0.113.42&#10;203.0.113.0/24&#10;203.0.113.*"><?php echo esc_textarea( implode( "\n", $options['ip_blacklist'] ?? array() ) ); ?></textarea>
+                            <textarea id="vigilante-f-firewall-ip-blacklist" name="firewall[ip_blacklist]" <?php disabled( $this->network_field_locked( 'firewall[ip_blacklist]' ) ); ?> rows="4" class="large-text code" placeholder="203.0.113.42&#10;203.0.113.0/24&#10;203.0.113.*"><?php echo esc_textarea( implode( "\n", $options['ip_blacklist'] ?? array() ) ); ?></textarea>
                             <p class="description">
                                 <?php esc_html_e( 'One IP per line. These IPs will be blocked immediately.', 'vigilante' ); ?>
                                 <br>
@@ -5146,36 +7425,49 @@ class Vigilante_Admin {
                             </p>
                         </td>
                     </tr>
+                    <?php endif; ?>
                 </table>
 
-                <h3><?php esc_html_e( 'User-Agent Lists', 'vigilante' ); ?></h3>
+                <?php
+                if ( $vg_in_network ) :
+                    // The lists of each site, counted, with the way to edit them (R3).
+                    $this->render_network_site_lists();
+                else :
+                    ?>
+
+                <h3><?php esc_html_e( 'User-Agent Lists', 'vigilante' ); ?><?php $this->render_scope_badge( 'site' ); ?></h3>
                 <p><?php esc_html_e( 'Partial matching: enter a keyword and any User-Agent containing it will be matched.', 'vigilante' ); ?></p>
                 <table class="form-table">
                     <tr>
                         <th scope="row"><label for="vigilante-f-firewall-ua-whitelist"><?php esc_html_e( 'User-Agents not treated as bots', 'vigilante' ); ?></label></th>
                         <td>
-                            <textarea id="vigilante-f-firewall-ua-whitelist" name="firewall[ua_whitelist]" <?php disabled( $vg_main_locked ); ?> rows="4" class="large-text code"><?php echo esc_textarea( implode( "\n", $options['ua_whitelist'] ?? array() ) ); ?></textarea>
+                            <textarea id="vigilante-f-firewall-ua-whitelist" name="firewall[ua_whitelist]" <?php disabled( $this->network_field_locked( 'firewall[ua_whitelist]' ) ); ?> <?php disabled( $vg_main_locked ); ?> rows="4" class="large-text code"><?php echo esc_textarea( implode( "\n", $options['ua_whitelist'] ?? array() ) ); ?></textarea>
                             <?php
                             // Until 3.0.11 this said the entries bypassed every
                             // firewall check, which stopped being true in PHP in
                             // 2.11.2 and in .htaccess in 3.0.11 (B109, point 2).
                             ?>
+                            <?php if ( is_multisite() && ! Vigilante_Settings::owns_shared_files() ) : ?>
+                            <p class="description"><?php esc_html_e( 'One per line. On this site, these User-Agents are exempt from the User-Agent rules applied in PHP. The server rules use the main site\'s list.', 'vigilante' ); ?></p>
+                            <?php else : ?>
                             <p class="description"><?php esc_html_e( 'One User-Agent, or part of one, per line. It only exempts them from Block Bad Bots and from the rule against an empty User-Agent: every other firewall rule still applies to them. Example: ManageWP, MainWP, UptimeRobot.', 'vigilante' ); ?></p>
+                            <?php endif; ?>
                         </td>
                     </tr>
                     <tr id="field-ua-blacklist">
                         <th scope="row"><label for="vigilante-f-firewall-ua-blacklist"><?php esc_html_e( 'User-Agent Blacklist', 'vigilante' ); ?></label></th>
                         <td>
-                            <textarea id="vigilante-f-firewall-ua-blacklist" name="firewall[ua_blacklist]" rows="4" class="large-text code"><?php echo esc_textarea( implode( "\n", $options['ua_blacklist'] ?? array() ) ); ?></textarea>
+                            <textarea id="vigilante-f-firewall-ua-blacklist" name="firewall[ua_blacklist]" <?php disabled( $this->network_field_locked( 'firewall[ua_blacklist]' ) ); ?> rows="4" class="large-text code"><?php echo esc_textarea( implode( "\n", $options['ua_blacklist'] ?? array() ) ); ?></textarea>
                             <p class="description"><?php esc_html_e( 'One User-Agent, or part of one, per line. Any visit whose User-Agent contains it is blocked. Lines that normal browsers or WordPress itself also send are not saved, because they would block people: to stop a bot that pretends to be a browser, block its IP.', 'vigilante' ); ?></p>
                             <div class="vigilante-ua-blacklist-status"><?php echo wp_kses_post( $this->ua_blacklist_status_html( $options['ua_blacklist'] ?? array() ) ); ?></div>
                         </td>
                     </tr>
                 </table>
+                <?php endif; ?>
             </div>
 
             <?php
-            $vg_shared_locked = $this->shared_files_locked();
+            $vg_shared_locked = $this->legacy_shared_lock();
             // Paint what is actually in force, not this site's unused copy.
             $vg_local_options = $options;
             $options = $this->get_section_for_display( 'firewall' );
@@ -5185,7 +7477,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Server Protection', 'vigilante' ); ?>
                     <span class="vigilante-method-badge htaccess"><?php esc_html_e( 'HTACCESS', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Server-level rules for Apache/LiteSpeed. These rules are processed before PHP.', 'vigilante' ); ?></p>
                 <?php $this->render_htaccess_write_notice(); ?>
 
@@ -5194,7 +7486,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Directory Browsing', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[disable_directory_browsing]" value="1" <?php checked( ! empty( $options['disable_directory_browsing'] ) ); ?>>
+                                <input type="checkbox" name="firewall[disable_directory_browsing]" <?php disabled( $this->network_field_locked( 'firewall[disable_directory_browsing]' ) ); ?> value="1" <?php checked( ! empty( $options['disable_directory_browsing'] ) ); ?>>
                                 <?php esc_html_e( 'Disable directory listing (Options -Indexes)', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -5203,7 +7495,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Protect wp-config.php', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[protect_wp_config]" value="1" <?php checked( ! empty( $options['protect_wp_config'] ) ); ?>>
+                                <input type="checkbox" name="firewall[protect_wp_config]" <?php disabled( $this->network_field_locked( 'firewall[protect_wp_config]' ) ); ?> value="1" <?php checked( ! empty( $options['protect_wp_config'] ) ); ?>>
                                 <?php esc_html_e( 'Block direct HTTP access to wp-config.php', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -5212,7 +7504,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Protect wp-includes', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[protect_wp_includes]" value="1" <?php checked( ! empty( $options['protect_wp_includes'] ) ); ?>>
+                                <input type="checkbox" name="firewall[protect_wp_includes]" <?php disabled( $this->network_field_locked( 'firewall[protect_wp_includes]' ) ); ?> value="1" <?php checked( ! empty( $options['protect_wp_includes'] ) ); ?>>
                                 <?php esc_html_e( 'Block direct access to PHP files in wp-includes', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -5221,7 +7513,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'PHP in Uploads', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[protect_uploads_php]" value="1" <?php checked( ! empty( $options['protect_uploads_php'] ) ); ?>>
+                                <input type="checkbox" name="firewall[protect_uploads_php]" <?php disabled( $this->network_field_locked( 'firewall[protect_uploads_php]' ) ); ?> value="1" <?php checked( ! empty( $options['protect_uploads_php'] ) ); ?>>
                                 <?php esc_html_e( 'Block PHP execution in wp-content/uploads', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -5230,7 +7522,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Update Folders', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[protect_upgrade_folders]" value="1" <?php checked( ! empty( $options['protect_upgrade_folders'] ) ); ?>>
+                                <input type="checkbox" name="firewall[protect_upgrade_folders]" <?php disabled( $this->network_field_locked( 'firewall[protect_upgrade_folders]' ) ); ?> value="1" <?php checked( ! empty( $options['protect_upgrade_folders'] ) ); ?>>
                                 <?php esc_html_e( 'Block web access to wp-content/upgrade and wp-content/upgrade-temp-backup', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'WordPress unpacks every update in these folders before moving it into place. Nobody needs to open them from a browser, and closing them stops attacks that call a file of an update while it is being installed.', 'vigilante' ); ?></p>
@@ -5246,7 +7538,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Sensitive Files', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[protect_sensitive_files]" value="1" <?php checked( ! empty( $options['protect_sensitive_files'] ) ); ?>>
+                                <input type="checkbox" name="firewall[protect_sensitive_files]" <?php disabled( $this->network_field_locked( 'firewall[protect_sensitive_files]' ) ); ?> value="1" <?php checked( ! empty( $options['protect_sensitive_files'] ) ); ?>>
                                 <?php esc_html_e( 'Block access to .sql, .bak, .log, .ini, readme.html, license.txt, licencia.txt', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -5255,7 +7547,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Limit HTTP Methods', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="firewall[limit_http_methods]" value="1" <?php checked( ! empty( $options['limit_http_methods'] ) ); ?>>
+                                <input type="checkbox" name="firewall[limit_http_methods]" <?php disabled( $this->network_field_locked( 'firewall[limit_http_methods]' ) ); ?> value="1" <?php checked( ! empty( $options['limit_http_methods'] ) ); ?>>
                                 <?php
                                 // Until 3.0.8 TRACE was in the list. Apache answers it
                                 // before reading .htaccess (measured with the Apache of
@@ -5270,14 +7562,7 @@ class Vigilante_Admin {
             </div>
             <?php $options = $vg_local_options; ?>
 
-            <p class="submit vigilante-submit-buttons">
-                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
-                </button>
-                <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
-                </button>
-            </p>
+            <?php $this->render_form_buttons( 'firewall' ); ?>
         </form>
         <?php
     }
@@ -5288,7 +7573,14 @@ class Vigilante_Admin {
     private function render_tab_login() {
         $is_disabled = $this->render_module_disabled_notice( 'login_security' );
         $options = $this->settings->get_section( 'login_security' );
-        $lockouts = $this->database->get_active_lockouts();
+        // On a network the lockouts are counted for every site at once (B146),
+        // with the addresses and user names tried on the other sites: only a
+        // network administrator sees and lifts them.
+        // login_counter_is_shared() and not login_counter_is_network(), which is
+        // false on the main site: its administrator without network rights saw
+        // and lifted the lockouts of the whole network (third blind round).
+        $lockouts_hidden = $this->database->login_counter_is_shared() && ! current_user_can( 'manage_network_options' );
+        $lockouts        = $lockouts_hidden ? array() : $this->database->get_active_lockouts();
         ?>
         <form class="vigilante-settings-form <?php echo $is_disabled ? 'vigilante-form-disabled' : ''; ?>" data-section="login_security" <?php echo $is_disabled ? 'inert' : ''; ?>>
             <div id="vigilante-section-login-main" class="vigilante-settings-section">
@@ -5296,21 +7588,21 @@ class Vigilante_Admin {
                     <?php esc_html_e( 'Login Protection', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
                     <span class="vigilante-method-badge database"><?php esc_html_e( 'Database', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Brute force protection and WordPress login hardening.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
                     <tr id="field-max-attempts">
                         <th scope="row"><label for="vigilante-f-login-security-max-attempts"><?php esc_html_e( 'Max Login Attempts', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-login-security-max-attempts" type="number" name="login_security[max_attempts]" value="<?php echo esc_attr( $options['max_attempts'] ?? 5 ); ?>" min="1" max="20" class="small-text">
+                            <input id="vigilante-f-login-security-max-attempts" type="number" name="login_security[max_attempts]" <?php disabled( $this->network_field_locked( 'login_security[max_attempts]' ) ); ?> value="<?php echo esc_attr( $options['max_attempts'] ?? 5 ); ?>" min="1" max="20" class="small-text">
                             <p class="description"><?php esc_html_e( 'Number of failed attempts before lockout.', 'vigilante' ); ?></p>
                         </td>
                     </tr>
                     <tr>
                         <th scope="row"><label for="vigilante-f-login-security-lockout-duration"><?php esc_html_e( 'Lockout Duration', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-login-security-lockout-duration" type="number" name="login_security[lockout_duration]" value="<?php echo esc_attr( ( $options['lockout_duration'] ?? 1800 ) / 60 ); ?>" min="1" max="1440" class="small-text">
+                            <input id="vigilante-f-login-security-lockout-duration" type="number" name="login_security[lockout_duration]" <?php disabled( $this->network_field_locked( 'login_security[lockout_duration]' ) ); ?> value="<?php echo esc_attr( ( $options['lockout_duration'] ?? 1800 ) / 60 ); ?>" min="1" max="1440" class="small-text">
                             <?php esc_html_e( 'minutes', 'vigilante' ); ?>
                         </td>
                     </tr>
@@ -5318,7 +7610,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Progressive Lockout', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="login_security[lockout_increment]" value="1" <?php checked( ! empty( $options['lockout_increment'] ) ); ?>>
+                                <input type="checkbox" name="login_security[lockout_increment]" <?php disabled( $this->network_field_locked( 'login_security[lockout_increment]' ) ); ?> value="1" <?php checked( ! empty( $options['lockout_increment'] ) ); ?>>
                                 <?php esc_html_e( 'Double lockout duration for repeat offenders', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -5327,7 +7619,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Hide Login Errors', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="login_security[hide_login_errors]" value="1" <?php checked( ! empty( $options['hide_login_errors'] ) ); ?>>
+                                <input type="checkbox" name="login_security[hide_login_errors]" <?php disabled( $this->network_field_locked( 'login_security[hide_login_errors]' ) ); ?> value="1" <?php checked( ! empty( $options['hide_login_errors'] ) ); ?>>
                                 <?php esc_html_e( 'Show generic error message instead of specific errors', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -5336,23 +7628,61 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Disable Application Passwords', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="login_security[disable_application_passwords]" value="1" <?php checked( ! empty( $options['disable_application_passwords'] ) ); ?>>
+                                <input type="checkbox" name="login_security[disable_application_passwords]" <?php disabled( $this->network_field_locked( 'login_security[disable_application_passwords]' ) ); ?> value="1" <?php checked( ! empty( $options['disable_application_passwords'] ) ); ?>>
                                 <?php esc_html_e( 'Disable WordPress application passwords feature', 'vigilante' ); ?>
                             </label>
                         </td>
                     </tr>
                 </table>
 
-                <h3><?php esc_html_e( 'Custom Login URL', 'vigilante' ); ?></h3>
+                <?php
+                // Each site keeps its own login address (3.2 of the 3.1.0
+                // plan): it is edited on the site, not in the network admin,
+                // which says instead whether the login screen of the subsites
+                // is closed (L1, phase 4). On a closed subsite the field gives
+                // way to the address of the main site (L2).
+                $vg_login_closed = 'network' !== $this->screen_context() && is_multisite() && Vigilante_Login_Security::subsite_login_closed();
+                if ( 'network' === $this->screen_context() ) {
+                    $this->render_subsite_login_status();
+                } elseif ( $vg_login_closed ) {
+                    $this->render_closed_login_url();
+                    // The address and its "Notify users" box give way to the
+                    // sentence of L2, but on a network not migrated yet the tab
+                    // still saves the rest, and a box that does not travel is
+                    // saved as unticked: it goes as it is stored (3.1.0, phase 5).
+                    if ( ! $this->network_field_locked( 'login_security[notify_on_login_url_change]' ) ) {
+                        printf( '<input type="hidden" name="login_security[notify_on_login_url_change]" value="%s">', ( $options['notify_on_login_url_change'] ?? true ) ? '1' : '0' );
+                    }
+                }
+                if ( 'network' !== $this->screen_context() && ! $vg_login_closed ) :
+                    // L4 (phase 5): before the migration too, the login address
+                    // of the main site is the network's business.
+                    $vg_login_url_legacy = $this->main_login_url_locked();
+                    ?>
+                <h3><?php esc_html_e( 'Custom Login URL', 'vigilante' ); ?><?php $this->render_scope_badge( 'site' ); ?></h3>
                 <table class="form-table">
                     <tr id="field-custom-login-url">
                         <th scope="row"><?php esc_html_e( 'Login URL Slug', 'vigilante' ); ?></th>
                         <td>
                             <code><?php echo esc_url( home_url( '/' ) ); ?></code>
-                            <input type="text" name="login_security[custom_login_url]" id="vigilante_custom_login_url" value="<?php echo esc_attr( $options['custom_login_url'] ?? '' ); ?>" class="regular-text" placeholder="<?php esc_attr_e( 'my-secret-login', 'vigilante' ); ?>">
+                            <input type="text" name="login_security[custom_login_url]" <?php disabled( $vg_login_url_legacy || $this->network_field_locked( 'login_security[custom_login_url]' ) ); ?> id="vigilante_custom_login_url" value="<?php echo esc_attr( $options['custom_login_url'] ?? '' ); ?>" class="regular-text" placeholder="<?php esc_attr_e( 'my-secret-login', 'vigilante' ); ?>">
                             <p class="description">
                                 <?php esc_html_e( '&#9432; Leave empty to use default wp-login.php. Use only lowercase letters, numbers and hyphens.', 'vigilante' ); ?>
                             </p>
+                            <?php
+                            // L3 (phase 4): on the main site of a network of
+                            // subdirectories, emptying this field opens the
+                            // login screen of every subsite, and changing it
+                            // changes where the whole network signs in.
+                            if ( is_multisite() && is_main_site() && '' === Vigilante_Login_Security::network_login_open_reason() ) :
+                                ?>
+                            <p class="description vigilante-login-url-network">
+                                <?php esc_html_e( 'On this network, the subsites that share this domain sign in here too: while this field has a value, their own login screen gives a 404 page.', 'vigilante' ); ?>
+                            </p>
+                            <?php endif; ?>
+                            <?php if ( $vg_login_url_legacy ) : ?>
+                            <p class="description vigilante-login-url-locked"><?php esc_html_e( 'Only a network administrator can change it.', 'vigilante' ); ?></p>
+                            <?php endif; ?>
                             <div class="vigilante-login-url-preview" <?php echo empty( $options['custom_login_url'] ) ? 'style="display:none;"' : ''; ?>>
                                 <p class="description">
                                     <strong><?php esc_html_e( 'Your login URL:', 'vigilante' ); ?></strong> 
@@ -5375,7 +7705,7 @@ class Vigilante_Admin {
                             <th scope="row"><?php esc_html_e( 'Notify users', 'vigilante' ); ?></th>
                             <td>
                                 <label>
-                                    <input type="checkbox" name="login_security[notify_on_login_url_change]" id="vigilante_notify_login_url_change" value="1" <?php checked( $options['notify_on_login_url_change'] ?? true ); ?>>
+                                    <input type="checkbox" name="login_security[notify_on_login_url_change]" <?php disabled( $this->network_field_locked( 'login_security[notify_on_login_url_change]' ) ); ?> id="vigilante_notify_login_url_change" value="1" <?php checked( $options['notify_on_login_url_change'] ?? true ); ?>>
                                     <?php esc_html_e( 'Notify affected users when the login URL changes', 'vigilante' ); ?>
                                 </label>
                                 <div class="vigilante-login-url-send-notification" style="margin-top:12px;">
@@ -5389,6 +7719,7 @@ class Vigilante_Admin {
                         </tr>
                     </table>
                 </div>
+                <?php endif; ?>
 
                 <?php $this->render_2fa_settings( $options ); ?>
 
@@ -5398,7 +7729,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Notify on Lockout', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="login_security[notify_on_lockout]" value="1" <?php checked( ! empty( $options['notify_on_lockout'] ) ); ?>>
+                                <input type="checkbox" name="login_security[notify_on_lockout]" <?php disabled( $this->network_field_locked( 'login_security[notify_on_lockout]' ) ); ?> value="1" <?php checked( ! empty( $options['notify_on_lockout'] ) ); ?>>
                                 <?php esc_html_e( 'Send email when an IP is locked out', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -5407,7 +7738,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Notify on Admin Login', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="login_security[notify_on_admin_login]" value="1" <?php checked( ! empty( $options['notify_on_admin_login'] ) ); ?>>
+                                <input type="checkbox" name="login_security[notify_on_admin_login]" <?php disabled( $this->network_field_locked( 'login_security[notify_on_admin_login]' ) ); ?> value="1" <?php checked( ! empty( $options['notify_on_admin_login'] ) ); ?>>
                                 <?php esc_html_e( 'Send email when an administrator logs in', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -5425,27 +7756,195 @@ class Vigilante_Admin {
                 </p>
             </div>
 
-            <p class="submit vigilante-submit-buttons">
-                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
-                </button>
-                <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
-                </button>
-            </p>
+            <?php $this->render_form_buttons( 'login_security' ); ?>
         </form>
 
-        <?php $this->render_lockout_info_section( $options, $lockouts ); ?>
+        <?php $this->render_lockout_info_section( $options, $lockouts, $lockouts_hidden ); ?>
+        <?php
+    }
+
+    /**
+     * Whether the login screen of the subsites is closed, and why not when it is not (L1)
+     *
+     * In the Login Security tab of the network admin, where whoever cannot
+     * sign in on a subsite looks first. It is not a setting: the closing
+     * depends on the network being one of subdirectories, on the main site
+     * hiding its login screen and on the switch in wp-config.php
+     * (Vigilante_Login_Security::subsite_login_closed()).
+     *
+     * @since 3.1.0
+     */
+    private function render_subsite_login_status() {
+        $reason  = Vigilante_Login_Security::network_login_open_reason();
+        $address = '' === $reason ? Vigilante_Login_Security::main_login_address() : '';
+        $main_id = (int) get_main_site_id();
+        ?>
+        <h3 id="vigilante-subsite-login"><?php esc_html_e( 'Subsite login', 'vigilante' ); ?></h3>
+        <table class="form-table">
+            <tr>
+                <th scope="row"><?php esc_html_e( 'Status', 'vigilante' ); ?></th>
+                <td class="vigilante-subsite-login-status">
+                    <?php if ( '' !== $address ) : ?>
+                        <p><span class="vigilante-pill vigilante-pill--ok"><?php esc_html_e( 'Closed', 'vigilante' ); ?></span></p>
+                        <p>
+                            <?php
+                            printf(
+                                /* translators: %s: the custom login URL of the main site */
+                                esc_html__( 'On every subsite that shares the main site\'s domain, the login screen gives the site\'s 404 page to visitors who are not signed in. Everyone signs in on the main site, at %s, and that session is valid on those subsites too.', 'vigilante' ),
+                                '<code>' . esc_html( $address ) . '</code>'
+                            );
+                            ?>
+                        </p>
+                        <?php $this->render_own_domain_sites( $main_id ); ?>
+                        <?php if ( ! $this->vigilant_network_active() ) : ?>
+                            <p class="description"><?php esc_html_e( 'Sites where Vigilant is not active keep their own login screen.', 'vigilante' ); ?></p>
+                        <?php endif; ?>
+                        <p class="description">
+                            <?php
+                            printf(
+                                /* translators: %s: a line of PHP to add to wp-config.php */
+                                esc_html__( 'To open the login of the subsites without signing in, add this line to wp-config.php: %s', 'vigilante' ),
+                                '<code>' . esc_html( "define( '" . Vigilante_Login_Security::SUBSITE_LOGIN_SWITCH . "', true );" ) . '</code>'
+                            );
+                            ?>
+                        </p>
+                    <?php else : ?>
+                        <p><span class="vigilante-pill vigilante-pill--off"><?php esc_html_e( 'Open', 'vigilante' ); ?></span></p>
+                        <p>
+                            <?php
+                            if ( 'switch' === $reason ) {
+                                printf(
+                                    /* translators: %s: name of a PHP constant */
+                                    esc_html__( 'The %s constant in wp-config.php keeps it open. Remove that line to close it again.', 'vigilante' ),
+                                    '<code>' . esc_html( Vigilante_Login_Security::SUBSITE_LOGIN_SWITCH ) . '</code>'
+                                );
+                            } elseif ( 'subdomain' === $reason ) {
+                                esc_html_e( 'This network uses subdomains, so every subsite has its own domain and keeps its own login screen.', 'vigilante' );
+                            } else {
+                                printf(
+                                    /* translators: %s: link to the Login Security tab of the main site */
+                                    esc_html__( 'The main site has no custom login URL, so there is no single address to sign in at. Set one on the %s and the login of the subsites that share its domain closes.', 'vigilante' ),
+                                    '<a href="' . esc_url( get_admin_url( $main_id, 'admin.php?page=vigilante&tab=login#field-custom-login-url' ) ) . '">' . esc_html__( 'main site\'s Login Security tab', 'vigilante' ) . '</a>'
+                                );
+                            }
+                            ?>
+                        </p>
+                    <?php endif; ?>
+                </td>
+            </tr>
+        </table>
+        <?php
+    }
+
+    /**
+     * The sites of this network with a domain of their own, which keep their login screen (L1)
+     *
+     * Up to five names and the count of the rest, from one query for the
+     * count and one for the names.
+     *
+     * @since 3.1.0
+     *
+     * @param int $main_id Main site ID.
+     */
+    private function render_own_domain_sites( $main_id ) {
+        $main = get_site( $main_id );
+
+        if ( ! $main instanceof WP_Site ) {
+            return;
+        }
+
+        $args  = array(
+            'network_id'     => (int) $main->network_id,
+            'domain__not_in' => array( $main->domain ),
+            'archived'       => 0,
+            'deleted'        => 0,
+            'spam'           => 0,
+        );
+        $total = (int) get_sites( array_merge( $args, array( 'count' => true ) ) );
+
+        if ( $total < 1 ) {
+            return;
+        }
+
+        $names = array();
+        foreach ( get_sites( array_merge( $args, array( 'number' => 5, 'orderby' => 'id' ) ) ) as $site ) {
+            $names[] = $this->network_site_name( $site );
+        }
+
+        $list = implode( _x( ', ', 'list separator', 'vigilante' ), $names );
+        if ( $total > count( $names ) ) {
+            $rest  = $total - count( $names );
+            $list .= ' ' . sprintf(
+                /* translators: %s: number of sites not named */
+                _n( 'and %s more', 'and %s more', $rest, 'vigilante' ),
+                number_format_i18n( $rest )
+            );
+        }
+        ?>
+        <p class="description">
+            <?php
+            printf(
+                /* translators: 1: number of sites, 2: list of site addresses */
+                esc_html( _n( '%1$s site with its own domain keeps its own login screen, because the session of the main site does not reach it: %2$s.', '%1$s sites with their own domain keep their own login screen, because the session of the main site does not reach them: %2$s.', $total, 'vigilante' ) ),
+                esc_html( number_format_i18n( $total ) ),
+                esc_html( $list )
+            );
+            ?>
+        </p>
+        <?php
+    }
+
+    /**
+     * Whether Vigilant is active for the whole network
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    private function vigilant_network_active() {
+        $basename = defined( 'VIGILANTE_PLUGIN_BASENAME' ) ? VIGILANTE_PLUGIN_BASENAME : 'vigilante/vigilante.php';
+        $sitewide = get_network_option( (int) get_current_network_id(), 'active_sitewide_plugins', array() );
+
+        return is_array( $sitewide ) && isset( $sitewide[ $basename ] );
+    }
+
+    /**
+     * The address of the main site, in place of the login URL field of a closed subsite (L2)
+     *
+     * @since 3.1.0
+     */
+    private function render_closed_login_url() {
+        $address = Vigilante_Login_Security::main_login_address();
+        ?>
+        <h3><?php esc_html_e( 'Custom Login URL', 'vigilante' ); ?><?php $this->render_scope_badge( 'network' ); ?></h3>
+        <table class="form-table">
+            <tr id="field-custom-login-url">
+                <th scope="row"><?php esc_html_e( 'Login URL Slug', 'vigilante' ); ?></th>
+                <td>
+                    <p class="vigilante-closed-login">
+                        <?php
+                        printf(
+                            /* translators: %s: the custom login URL of the main site */
+                            esc_html__( 'This site\'s login screen is closed, as on every site that shares the main site\'s domain: visitors who are not signed in get a 404 page here. Sign in on the main site, at %s, and your session is valid on this site too.', 'vigilante' ),
+                            '<code>' . esc_html( $address ) . '</code>'
+                        );
+                        ?>
+                    </p>
+                </td>
+            </tr>
+        </table>
         <?php
     }
 
     /**
      * Render lockout information and blocked IPs section
      *
-     * @param array $options  Login security options.
-     * @param array $lockouts Currently locked out IPs.
+     * @param array $options         Login security options.
+     * @param array $lockouts        Currently locked out IPs.
+     * @param bool  $lockouts_hidden The lockouts are the network's and this
+     *                               administrator cannot see them (3.1.0, B146).
      */
-    private function render_lockout_info_section( $options, $lockouts ) {
+    private function render_lockout_info_section( $options, $lockouts, $lockouts_hidden = false ) {
         $max_attempts      = absint( $options['max_attempts'] ?? 5 );
         $lockout_duration  = absint( $options['lockout_duration'] ?? 1800 );
         $lockout_increment = ! empty( $options['lockout_increment'] );
@@ -5459,6 +7958,11 @@ class Vigilante_Admin {
             /* translators: %s: number of IP addresses blocked right now. */
             ? sprintf( _n( '%s IP blocked', '%s IPs blocked', $vg_blocked, 'vigilante' ), number_format_i18n( $vg_blocked ) )
             : __( 'No IPs blocked', 'vigilante' );
+        // The count is not this site's to give: an empty summary paints nothing
+        // on the folded heading, where "No IPs blocked" would be false.
+        if ( $lockouts_hidden ) {
+            $vg_blocked_summary = '';
+        }
         ?>
         <div class="vigilante-settings-section vigilante-lockout-section" data-vigilante-summary="<?php echo esc_attr( $vg_blocked_summary ); ?>">
             <h2 id="vigilante-section-login-status"><?php esc_html_e( 'Login Protection Status', 'vigilante' ); ?></h2>
@@ -5552,6 +8056,11 @@ class Vigilante_Admin {
                                 ?>
                             </span>
                         </p>
+                        <?php elseif ( $lockouts_hidden ) : ?>
+                        <p class="vigilante-network-blocks-note">
+                            <span class="dashicons dashicons-info-outline" aria-hidden="true"></span>
+                            <?php echo esc_html( self::network_blocks_note( ! Vigilante_Network_Config::active_on_main_site() ) ); ?>
+                        </p>
                         <?php else : ?>
                         <span class="dashicons dashicons-yes-alt" style="color: #00a32a; font-size: 20px; width: 20px; height: 20px; vertical-align: middle;"></span>
                         <span style="vertical-align: middle; margin-left: 5px;"><?php esc_html_e( 'No IPs are currently blocked. All clear!', 'vigilante' ); ?></span>
@@ -5627,15 +8136,20 @@ class Vigilante_Admin {
             <?php esc_html_e( 'Two-Factor Authentication (2FA)', 'vigilante' ); ?>
             <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
             <span class="vigilante-method-badge database"><?php esc_html_e( 'Database', 'vigilante' ); ?></span>
+            <?php $this->render_scope_badge( 'network' ); ?>
         </h3>
+        <?php if ( 'site' === $this->screen_context() ) : ?>
+        <p class="description"><?php esc_html_e( 'Two-factor authentication is set by the network administrator for every site. Each person sets up their app from their profile, as before.', 'vigilante' ); ?></p>
+        <?php else : ?>
         <p class="description"><?php esc_html_e( 'Require a second verification step after password. Choose between email codes or an authenticator app (TOTP).', 'vigilante' ); ?></p>
+        <?php endif; ?>
         
         <table class="form-table">
             <tr>
                 <th scope="row"><?php esc_html_e( 'Enable 2FA', 'vigilante' ); ?></th>
                 <td>
                     <label>
-                        <input type="checkbox" name="login_security[two_factor][enabled]" id="vigilante_2fa_enabled" value="1" <?php checked( ! empty( $two_factor['enabled'] ) ); ?>>
+                        <input type="checkbox" name="login_security[two_factor][enabled]" <?php disabled( $this->network_field_locked( 'login_security[two_factor][enabled]' ) ); ?> id="vigilante_2fa_enabled" value="1" <?php checked( ! empty( $two_factor['enabled'] ) ); ?>>
                         <?php esc_html_e( 'Enable two-factor authentication', 'vigilante' ); ?>
                     </label>
                 </td>
@@ -5649,7 +8163,7 @@ class Vigilante_Admin {
                     <td>
                         <fieldset class="vigilante-2fa-method-selector">
                             <label class="vigilante-2fa-method-option <?php echo 'email' === $method ? 'selected' : ''; ?>">
-                                <input type="radio" name="login_security[two_factor][method]" value="email" <?php checked( $method, 'email' ); ?>>
+                                <input type="radio" name="login_security[two_factor][method]" <?php disabled( $this->network_field_locked( 'login_security[two_factor][method]' ) ); ?> value="email" <?php checked( $method, 'email' ); ?>>
                                 <span class="dashicons dashicons-email"></span>
                                 <span class="method-info">
                                     <strong><?php esc_html_e( 'Email code', 'vigilante' ); ?></strong>
@@ -5657,7 +8171,7 @@ class Vigilante_Admin {
                                 </span>
                             </label>
                             <label class="vigilante-2fa-method-option <?php echo 'totp' === $method ? 'selected' : ''; ?>">
-                                <input type="radio" name="login_security[two_factor][method]" value="totp" <?php checked( $method, 'totp' ); ?>>
+                                <input type="radio" name="login_security[two_factor][method]" <?php disabled( $this->network_field_locked( 'login_security[two_factor][method]' ) ); ?> value="totp" <?php checked( $method, 'totp' ); ?>>
                                 <span class="dashicons dashicons-smartphone"></span>
                                 <span class="method-info">
                                     <strong><?php esc_html_e( 'Authenticator app (TOTP)', 'vigilante' ); ?></strong>
@@ -5677,7 +8191,7 @@ class Vigilante_Admin {
                             ?>
                             <label>
                                 <input type="checkbox" 
-                                       name="login_security[two_factor][enforced_roles][]" 
+                                       name="login_security[two_factor][enforced_roles][]" <?php disabled( $this->network_field_locked( 'login_security[two_factor][enforced_roles][]' ) ); ?> 
                                        value="<?php echo esc_attr( $role_slug ); ?>"
                                        <?php checked( in_array( $role_slug, $enforced, true ) ); ?>>
                                 <span class="role-name"><?php echo esc_html( translate_user_role( $role_data['name'] ) ); ?></span>
@@ -5686,6 +8200,9 @@ class Vigilante_Admin {
                             <?php endforeach; ?>
                         </div>
                         <p class="description"><?php esc_html_e( 'Users with these roles will be required to verify with the selected method.', 'vigilante' ); ?></p>
+                        <?php if ( 'normal' !== $this->screen_context() ) : ?>
+                        <p class="description"><?php esc_html_e( '(on any site of the network)', 'vigilante' ); ?></p>
+                        <?php endif; ?>
                     </td>
                 </tr>
                 <tr>
@@ -5710,7 +8227,7 @@ class Vigilante_Admin {
                                 <div class="vigilante-2fa-excluded-user" data-user-id="<?php echo esc_attr( $user_id ); ?>">
                                     <span class="user-display"><?php echo esc_html( $user->display_name . ' (' . $user->user_email . ')' ); ?></span>
                                     <button type="button" class="remove-user" aria-label="<?php esc_attr_e( 'Remove', 'vigilante' ); ?>">&times;</button>
-                                    <input type="hidden" name="login_security[two_factor][excluded_users][]" value="<?php echo esc_attr( $user_id ); ?>">
+                                    <input type="hidden" name="login_security[two_factor][excluded_users][]" <?php disabled( $this->network_field_locked( 'login_security[two_factor][excluded_users][]' ) ); ?> value="<?php echo esc_attr( $user_id ); ?>">
                                 </div>
                                 <?php endforeach; ?>
                             </div>
@@ -5724,7 +8241,7 @@ class Vigilante_Admin {
                     <th scope="row"><?php esc_html_e( 'Remember device', 'vigilante' ); ?></th>
                     <td>
                         <label>
-                            <input type="checkbox" name="login_security[two_factor][allow_remember_device]" value="1" <?php checked( ! empty( $two_factor['allow_remember_device'] ) ); ?>>
+                            <input type="checkbox" name="login_security[two_factor][allow_remember_device]" <?php disabled( $this->network_field_locked( 'login_security[two_factor][allow_remember_device]' ) ); ?> value="1" <?php checked( ! empty( $two_factor['allow_remember_device'] ) ); ?>>
                             <?php esc_html_e( 'Allow users to skip 2FA verification on trusted devices', 'vigilante' ); ?>
                         </label>
                         <p class="description">
@@ -5744,7 +8261,7 @@ class Vigilante_Admin {
                     <th scope="row"><label for="vigilante-f-login-security-two-factor-grace-period-days"><?php esc_html_e( 'Grace period', 'vigilante' ); ?></label></th>
                     <td>
                         <input id="vigilante-f-login-security-two-factor-grace-period-days" type="number" 
-                               name="login_security[two_factor][grace_period_days]" 
+                               name="login_security[two_factor][grace_period_days]" <?php disabled( $this->network_field_locked( 'login_security[two_factor][grace_period_days]' ) ); ?> 
                                value="<?php echo esc_attr( $grace_days ); ?>" 
                                min="0" max="30" class="small-text">
                         <?php esc_html_e( 'days', 'vigilante' ); ?>
@@ -5757,7 +8274,7 @@ class Vigilante_Admin {
                     <th scope="row"><label for="vigilante-f-login-security-two-factor-email-from-name"><?php esc_html_e( 'Email sender name', 'vigilante' ); ?></label></th>
                     <td>
                         <input id="vigilante-f-login-security-two-factor-email-from-name" type="text" 
-                               name="login_security[two_factor][email_from_name]" 
+                               name="login_security[two_factor][email_from_name]" <?php disabled( $this->network_field_locked( 'login_security[two_factor][email_from_name]' ) ); ?> 
                                value="<?php echo esc_attr( $two_factor['email_from_name'] ?? '' ); ?>" 
                                class="regular-text vigilante-2fa-email-from"
                                placeholder="<?php echo esc_attr( get_bloginfo( 'name' ) ); ?>">
@@ -5765,6 +8282,11 @@ class Vigilante_Admin {
                     </td>
                 </tr>
 
+                <?php
+                // These two act on accounts of the whole network, so on a
+                // migrated network they live in the network admin (S3).
+                if ( 'site' !== $this->screen_context() ) :
+                    ?>
                 <!-- TOTP-specific: Reset users -->
                 <tr class="vigilante-2fa-totp-only" <?php echo 'totp' !== $method ? 'style="display:none;"' : ''; ?>>
                     <th scope="row"><?php esc_html_e( 'Reset user TOTP', 'vigilante' ); ?></th>
@@ -5947,6 +8469,7 @@ class Vigilante_Admin {
                         <p class="description"><?php esc_html_e( 'Until they set up the app, these accounts log in with a code sent by email. Once their grace period ends, the dashboard only lets them into their profile to set it up. Send reminder emails them the setup instructions again.', 'vigilante' ); ?></p>
                     </td>
                 </tr>
+                <?php endif; ?>
             </table>
 
             <h3><?php esc_html_e( 'User notification', 'vigilante' ); ?></h3>
@@ -5955,7 +8478,7 @@ class Vigilante_Admin {
                     <th scope="row"><?php esc_html_e( 'Notify on enable', 'vigilante' ); ?></th>
                     <td>
                         <label>
-                            <input type="checkbox" name="login_security[two_factor][notify_on_enable]" value="1" <?php checked( $two_factor['notify_on_enable'] ?? true ); ?>>
+                            <input type="checkbox" name="login_security[two_factor][notify_on_enable]" <?php disabled( $this->network_field_locked( 'login_security[two_factor][notify_on_enable]' ) ); ?> value="1" <?php checked( $two_factor['notify_on_enable'] ?? true ); ?>>
                             <?php esc_html_e( 'Send notification email to affected users when 2FA is enabled', 'vigilante' ); ?>
                         </label>
                         
@@ -6006,6 +8529,12 @@ class Vigilante_Admin {
          * with a permission error, which is worse than showing nothing.
          */
         if ( ! Vigilante_Settings::can_write_shared_files() ) {
+            return;
+        }
+
+        // A screen of a site of a migrated network changes no network setting
+        // (decision 4 of the 3.1.0 plan): the offer is in the network admin.
+        if ( 'site' === $this->screen_context() ) {
             return;
         }
 
@@ -6110,7 +8639,7 @@ class Vigilante_Admin {
         $is_disabled = $this->render_module_disabled_notice( 'security_headers' );
         // Every setting on this tab ends up in .htaccess, so on a subsite the
         // whole tab is somebody else's, values included.
-        $vg_shared_locked = $this->shared_files_locked();
+        $vg_shared_locked = $this->legacy_shared_lock();
         $options = $this->get_section_for_display( 'security_headers' );
         ?>
         <?php $this->render_headers_recovery_offer(); ?>
@@ -6121,7 +8650,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Security Headers', 'vigilante' ); ?>
                     <span class="vigilante-method-badge htaccess"><?php esc_html_e( 'HTACCESS', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'HTTP headers sent with every response via .htaccess (mod_headers).', 'vigilante' ); ?></p>
                 <?php $this->render_htaccess_write_notice(); ?>
 
@@ -6129,7 +8658,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-security-headers-x-frame-options"><?php esc_html_e( 'X-Frame-Options', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-security-headers-x-frame-options" name="security_headers[x_frame_options]">
+                            <select id="vigilante-f-security-headers-x-frame-options" name="security_headers[x_frame_options]" <?php disabled( $this->network_field_locked( 'security_headers[x_frame_options]' ) ); ?>>
                                 <option value="" <?php selected( empty( $options['x_frame_options'] ) ); ?>><?php esc_html_e( 'Disabled', 'vigilante' ); ?></option>
                                 <option value="SAMEORIGIN" <?php selected( $options['x_frame_options'] ?? '', 'SAMEORIGIN' ); ?>>SAMEORIGIN</option>
                                 <option value="DENY" <?php selected( $options['x_frame_options'] ?? '', 'DENY' ); ?>>DENY</option>
@@ -6141,7 +8670,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'X-Content-Type-Options', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[x_content_type_options]" value="1" <?php checked( ! empty( $options['x_content_type_options'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[x_content_type_options]" <?php disabled( $this->network_field_locked( 'security_headers[x_content_type_options]' ) ); ?> value="1" <?php checked( ! empty( $options['x_content_type_options'] ) ); ?>>
                                 <?php esc_html_e( 'Add nosniff header to prevent MIME type sniffing', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6149,7 +8678,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-security-headers-referrer-policy"><?php esc_html_e( 'Referrer-Policy', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-security-headers-referrer-policy" name="security_headers[referrer_policy]">
+                            <select id="vigilante-f-security-headers-referrer-policy" name="security_headers[referrer_policy]" <?php disabled( $this->network_field_locked( 'security_headers[referrer_policy]' ) ); ?>>
                                 <option value="" <?php selected( empty( $options['referrer_policy'] ) ); ?>><?php esc_html_e( 'Disabled', 'vigilante' ); ?></option>
                                 <option value="no-referrer" <?php selected( $options['referrer_policy'] ?? '', 'no-referrer' ); ?>>no-referrer</option>
                                 <option value="strict-origin-when-cross-origin" <?php selected( $options['referrer_policy'] ?? '', 'strict-origin-when-cross-origin' ); ?>>strict-origin-when-cross-origin</option>
@@ -6165,7 +8694,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Enable CSP', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[csp][enabled]" value="1" <?php checked( ! empty( $options['csp']['enabled'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[csp][enabled]" <?php disabled( $this->network_field_locked( 'security_headers[csp][enabled]' ) ); ?> value="1" <?php checked( ! empty( $options['csp']['enabled'] ) ); ?>>
                                 <?php esc_html_e( 'Enable Content Security Policy', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'The default policy includes upgrade-insecure-requests, which asks browsers to request every http:// resource over https. Vigilant writes it only when the site address starts with https://, because on a site served over http it would stop every stylesheet, script and image from loading. If your site is served over https through a proxy or CDN that terminates TLS, set the site address to https:// in Settings > General; the rules follow the next time this tab is saved or Vigilant is updated.', 'vigilante' ); ?></p>
@@ -6175,21 +8704,26 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Report Only Mode', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[csp][report_only]" value="1" <?php checked( ! empty( $options['csp']['report_only'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[csp][report_only]" <?php disabled( $this->network_field_locked( 'security_headers[csp][report_only]' ) ); ?> value="1" <?php checked( ! empty( $options['csp']['report_only'] ) ); ?>>
                                 <?php esc_html_e( 'Report violations without blocking (for testing)', 'vigilante' ); ?>
                             </label>
                         </td>
                     </tr>
                 </table>
 
-                <h3 id="vigilante-section-headers-force-https"><?php esc_html_e( 'HTTPS', 'vigilante' ); ?></h3>
+                <h3 id="vigilante-section-headers-force-https"><?php esc_html_e( 'HTTPS', 'vigilante' ); ?><?php $this->render_scope_badge( 'network' ); ?></h3>
+                <?php if ( 'site' === $this->screen_context() && 0 !== strpos( (string) get_option( 'home' ), 'https://' ) ) : // The address the HTTPS options read (class-https-enforcer.php). ?>
+                <div class="notice notice-warning inline vigilante-https-not-here">
+                    <p><?php esc_html_e( 'This site\'s address still starts with http://, so these options do not apply to it. A network administrator changes it in Network Admin › Sites.', 'vigilante' ); ?></p>
+                </div>
+                <?php endif; ?>
                 <p class="description"><?php esc_html_e( 'HTTPS is strongly recommended, but Vigilant will not impose it. Enable only what your site already supports.', 'vigilante' ); ?></p>
                 <table class="form-table">
                     <tr>
                         <th scope="row"><?php esc_html_e( 'Redirect HTTP to HTTPS', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[redirect_http_to_https]" value="1" <?php checked( ! empty( $options['redirect_http_to_https'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[redirect_http_to_https]" <?php disabled( $this->network_field_locked( 'security_headers[redirect_http_to_https]' ) ); ?> value="1" <?php checked( ! empty( $options['redirect_http_to_https'] ) ); ?>>
                                 <?php esc_html_e( 'Send visitors arriving over HTTP to the HTTPS address', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'Only applies when the site address is already an https:// one. On a site still published over HTTP it does nothing, so it cannot leave the site unreachable.', 'vigilante' ); ?></p>
@@ -6199,7 +8733,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Fix Mixed Content', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[fix_mixed_content]" value="1" <?php checked( ! empty( $options['fix_mixed_content'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[fix_mixed_content]" <?php disabled( $this->network_field_locked( 'security_headers[fix_mixed_content]' ) ); ?> value="1" <?php checked( ! empty( $options['fix_mixed_content'] ) ); ?>>
                                 <?php esc_html_e( 'Rewrite this site http:// resources to https://', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'Off by default. Only touches addresses of this same site, and only when the site is already served over HTTPS, so it cannot break an external resource. Useful right after moving a site to HTTPS, when old content still points at http:// addresses.', 'vigilante' ); ?></p>
@@ -6209,7 +8743,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Upgrade Insecure Requests', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[upgrade_insecure_requests]" value="1" <?php checked( ! empty( $options['upgrade_insecure_requests'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[upgrade_insecure_requests]" <?php disabled( $this->network_field_locked( 'security_headers[upgrade_insecure_requests]' ) ); ?> value="1" <?php checked( ! empty( $options['upgrade_insecure_requests'] ) ); ?>>
                                 <?php esc_html_e( 'Ask browsers to upgrade every http:// request to https://', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( '&#9888; Off by default. This one also covers resources hosted elsewhere: anything served from a domain with no HTTPS stops loading instead of loading insecurely. Turn it on once you know every external resource the site uses is available over HTTPS.', 'vigilante' ); ?></p>
@@ -6219,7 +8753,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Rewrite Site Address on Activation', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[force_https]" value="1" <?php checked( ! empty( $options['force_https'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[force_https]" <?php disabled( $this->network_field_locked( 'security_headers[force_https]' ) ); ?> value="1" <?php checked( ! empty( $options['force_https'] ) ); ?>>
                                 <?php esc_html_e( 'Change the WordPress and site addresses to https:// when the plugin is activated', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( '&#9888; Off by default. This writes to the WordPress Address and Site Address settings, and turning the plugin off later does not undo it. It only runs on activation, and only when the site answers over HTTPS.', 'vigilante' ); ?></p>
@@ -6239,10 +8773,10 @@ class Vigilante_Admin {
                         <td>
                             <?php if ( ! $vig_home_https ) : ?>
                                 <?php /* A disabled checkbox is not submitted, and a boolean missing from the post is treated as unticked, so saving the tab would silently switch HSTS off. Carry the stored value instead. */ ?>
-                                <input type="hidden" name="security_headers[hsts][enabled]" value="<?php echo ! empty( $options['hsts']['enabled'] ) ? '1' : '0'; ?>">
+                                <input type="hidden" name="security_headers[hsts][enabled]" <?php disabled( $this->network_field_locked( 'security_headers[hsts][enabled]' ) ); ?> value="<?php echo ! empty( $options['hsts']['enabled'] ) ? '1' : '0'; ?>">
                             <?php endif; ?>
                             <label>
-                                <input type="checkbox" name="security_headers[hsts][enabled]" value="1" <?php checked( ! empty( $options['hsts']['enabled'] ) ); ?> <?php disabled( ! $vig_home_https ); ?>>
+                                <input type="checkbox" name="security_headers[hsts][enabled]" <?php disabled( $this->network_field_locked( 'security_headers[hsts][enabled]' ) ); ?> value="1" <?php checked( ! empty( $options['hsts']['enabled'] ) ); ?> <?php disabled( ! $vig_home_https ); ?>>
                                 <?php esc_html_e( 'Send the Strict-Transport-Security header', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( '&#9888; Hard to undo: browsers remember it for the whole max age even if you turn it off later, so a site that loses its certificate stays unreachable until it expires. Start with a short max age.', 'vigilante' ); ?></p>
@@ -6251,7 +8785,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-security-headers-hsts-max-age"><?php esc_html_e( 'Max Age', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-security-headers-hsts-max-age" name="security_headers[hsts][max_age]">
+                            <select id="vigilante-f-security-headers-hsts-max-age" name="security_headers[hsts][max_age]" <?php disabled( $this->network_field_locked( 'security_headers[hsts][max_age]' ) ); ?>>
                                 <option value="86400" <?php selected( $options['hsts']['max_age'] ?? 31536000, 86400 ); ?>><?php esc_html_e( '1 day (testing)', 'vigilante' ); ?></option>
                                 <option value="2592000" <?php selected( $options['hsts']['max_age'] ?? 31536000, 2592000 ); ?>><?php esc_html_e( '30 days', 'vigilante' ); ?></option>
                                 <option value="31536000" <?php selected( $options['hsts']['max_age'] ?? 31536000, 31536000 ); ?>><?php esc_html_e( '1 year (recommended)', 'vigilante' ); ?></option>
@@ -6263,7 +8797,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Include Subdomains', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[hsts][include_subdomains]" value="1" <?php checked( ! empty( $options['hsts']['include_subdomains'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[hsts][include_subdomains]" <?php disabled( $this->network_field_locked( 'security_headers[hsts][include_subdomains]' ) ); ?> value="1" <?php checked( ! empty( $options['hsts']['include_subdomains'] ) ); ?>>
                                 <?php esc_html_e( 'Apply HSTS to all subdomains', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6277,7 +8811,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Server Signature', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[hide_server_signature]" value="1" <?php checked( ! empty( $options['hide_server_signature'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[hide_server_signature]" <?php disabled( $this->network_field_locked( 'security_headers[hide_server_signature]' ) ); ?> value="1" <?php checked( ! empty( $options['hide_server_signature'] ) ); ?>>
                                 <?php esc_html_e( 'Hide server signature (ServerSignature Off)', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6286,7 +8820,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Remove Fingerprinting Headers', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="security_headers[remove_fingerprinting_headers]" value="1" <?php checked( ! empty( $options['remove_fingerprinting_headers'] ) ); ?>>
+                                <input type="checkbox" name="security_headers[remove_fingerprinting_headers]" <?php disabled( $this->network_field_locked( 'security_headers[remove_fingerprinting_headers]' ) ); ?> value="1" <?php checked( ! empty( $options['remove_fingerprinting_headers'] ) ); ?>>
                                 <?php esc_html_e( 'Remove X-Powered-By and Server headers', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6299,14 +8833,14 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Cross-Origin Policies', 'vigilante' ); ?>
                     <span class="vigilante-method-badge htaccess"><?php esc_html_e( 'HTACCESS', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Control how other origins may open, embed or fetch your site. Vigilant already sends these headers with the values below.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
                     <tr>
                         <th scope="row"><label for="vigilante-f-security-headers-coop"><?php esc_html_e( 'Cross-Origin-Opener-Policy (COOP)', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-security-headers-coop" name="security_headers[cross_origin_policies][opener_policy]">
+                            <select id="vigilante-f-security-headers-coop" name="security_headers[cross_origin_policies][opener_policy]" <?php disabled( $this->network_field_locked( 'security_headers[cross_origin_policies][opener_policy]' ) ); ?>>
                                 <option value="" <?php selected( empty( $vg_cop['opener_policy'] ) ); ?>><?php esc_html_e( 'Disabled (header not sent)', 'vigilante' ); ?></option>
                                 <option value="unsafe-none" <?php selected( $vg_cop['opener_policy'] ?? '', 'unsafe-none' ); ?>>unsafe-none</option>
                                 <option value="same-origin-allow-popups" <?php selected( $vg_cop['opener_policy'] ?? '', 'same-origin-allow-popups' ); ?>><?php esc_html_e( 'same-origin-allow-popups (recommended)', 'vigilante' ); ?></option>
@@ -6318,7 +8852,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-security-headers-coep"><?php esc_html_e( 'Cross-Origin-Embedder-Policy (COEP)', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-security-headers-coep" name="security_headers[cross_origin_policies][embedder_policy]">
+                            <select id="vigilante-f-security-headers-coep" name="security_headers[cross_origin_policies][embedder_policy]" <?php disabled( $this->network_field_locked( 'security_headers[cross_origin_policies][embedder_policy]' ) ); ?>>
                                 <option value="unsafe-none" <?php selected( ( $vg_cop['embedder_policy'] ?? 'unsafe-none' ), 'unsafe-none' ); ?>><?php esc_html_e( 'unsafe-none (header not sent)', 'vigilante' ); ?></option>
                                 <option value="credentialless" <?php selected( $vg_cop['embedder_policy'] ?? '', 'credentialless' ); ?>>credentialless</option>
                                 <option value="require-corp" <?php selected( $vg_cop['embedder_policy'] ?? '', 'require-corp' ); ?>>require-corp</option>
@@ -6329,7 +8863,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-security-headers-corp"><?php esc_html_e( 'Cross-Origin-Resource-Policy (CORP)', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-security-headers-corp" name="security_headers[cross_origin_policies][resource_policy]">
+                            <select id="vigilante-f-security-headers-corp" name="security_headers[cross_origin_policies][resource_policy]" <?php disabled( $this->network_field_locked( 'security_headers[cross_origin_policies][resource_policy]' ) ); ?>>
                                 <option value="" <?php selected( empty( $vg_cop['resource_policy'] ) ); ?>><?php esc_html_e( 'Disabled (header not sent)', 'vigilante' ); ?></option>
                                 <option value="same-site" <?php selected( $vg_cop['resource_policy'] ?? '', 'same-site' ); ?>>same-site</option>
                                 <option value="same-origin" <?php selected( $vg_cop['resource_policy'] ?? '', 'same-origin' ); ?>>same-origin</option>
@@ -6342,9 +8876,14 @@ class Vigilante_Admin {
             </div>
 
             <p class="submit vigilante-submit-buttons">
-                <?php if ( ! $vg_shared_locked ) : ?>
-                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
+                <?php
+                // On a site of a migrated network the whole tab is the
+                // network's: no button to save or reset (S4 of the 3.1.0 sketches).
+                if ( ! $vg_shared_locked && 'site' !== $this->screen_context() ) :
+                    $vg_label = $this->save_button_label();
+                    ?>
+                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php echo esc_attr( $vg_label ); ?>">
+                    <?php echo esc_html( $vg_label ); ?>
                 </button>
                 <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
                     <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
@@ -6373,14 +8912,14 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'REST API Security', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Control access to WordPress REST API endpoints.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
                     <tr>
                         <th scope="row"><label for="vigilante-f-rest-api-security-mode"><?php esc_html_e( 'Access Mode', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-rest-api-security-mode" name="rest_api_security[mode]">
+                            <select id="vigilante-f-rest-api-security-mode" name="rest_api_security[mode]" <?php disabled( $this->network_field_locked( 'rest_api_security[mode]' ) ); ?>>
                                 <option value="open" <?php selected( $options['mode'] ?? 'selective', 'open' ); ?>><?php esc_html_e( 'Open - Allow all requests', 'vigilante' ); ?></option>
                                 <option value="selective" <?php selected( $options['mode'] ?? 'selective', 'selective' ); ?>><?php esc_html_e( 'Selective - Protect sensitive endpoints', 'vigilante' ); ?></option>
                                 <option value="authenticated_only" <?php selected( $options['mode'] ?? 'selective', 'authenticated_only' ); ?>><?php esc_html_e( 'Authenticated - Require login for all', 'vigilante' ); ?></option>
@@ -6392,7 +8931,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Block User Enumeration', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="rest_api_security[block_user_enumeration]" value="1" <?php checked( ! empty( $options['block_user_enumeration'] ) ); ?>>
+                                <input type="checkbox" name="rest_api_security[block_user_enumeration]" <?php disabled( $this->network_field_locked( 'rest_api_security[block_user_enumeration]' ) ); ?> value="1" <?php checked( ! empty( $options['block_user_enumeration'] ) ); ?>>
                                 <?php esc_html_e( 'Protect /wp/v2/users endpoint for unauthenticated users', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6401,7 +8940,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Disable JSONP', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="rest_api_security[disable_jsonp]" value="1" <?php checked( ! empty( $options['disable_jsonp'] ) ); ?>>
+                                <input type="checkbox" name="rest_api_security[disable_jsonp]" <?php disabled( $this->network_field_locked( 'rest_api_security[disable_jsonp]' ) ); ?> value="1" <?php checked( ! empty( $options['disable_jsonp'] ) ); ?>>
                                 <?php esc_html_e( 'Disable JSONP support in REST API', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6409,14 +8948,7 @@ class Vigilante_Admin {
                 </table>
             </div>
 
-            <p class="submit vigilante-submit-buttons">
-                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
-                </button>
-                <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
-                </button>
-            </p>
+            <?php $this->render_form_buttons( 'rest_api_security' ); ?>
         </form>
         <?php
     }
@@ -6444,7 +8976,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Username & password protection', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Enforce secure username and password policies.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -6452,7 +8984,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Block Insecure Usernames', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[block_insecure_usernames]" value="1" <?php checked( ! empty( $options['block_insecure_usernames'] ) ); ?>>
+                                <input type="checkbox" name="user_security[block_insecure_usernames]" <?php disabled( $this->network_field_locked( 'user_security[block_insecure_usernames]' ) ); ?> value="1" <?php checked( ! empty( $options['block_insecure_usernames'] ) ); ?>>
                                 <?php esc_html_e( 'Prevent creation of users with common usernames (admin, administrator, etc.)', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6476,7 +9008,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Enforce Strong Passwords', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[force_strong_passwords]" value="1" <?php checked( ! empty( $options['force_strong_passwords'] ) ); ?>>
+                                <input type="checkbox" name="user_security[force_strong_passwords]" <?php disabled( $this->network_field_locked( 'user_security[force_strong_passwords]' ) ); ?> value="1" <?php checked( ! empty( $options['force_strong_passwords'] ) ); ?>>
                                 <?php esc_html_e( 'Check passwords against the requirements below when a user sets or changes one', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6484,7 +9016,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-user-security-min-password-length"><?php esc_html_e( 'Minimum Password Length', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-user-security-min-password-length" type="number" name="user_security[min_password_length]" value="<?php echo esc_attr( $options['min_password_length'] ?? 12 ); ?>" min="6" max="32" class="small-text">
+                            <input id="vigilante-f-user-security-min-password-length" type="number" name="user_security[min_password_length]" <?php disabled( $this->network_field_locked( 'user_security[min_password_length]' ) ); ?> value="<?php echo esc_attr( $options['min_password_length'] ?? 12 ); ?>" min="6" max="32" class="small-text">
                             <?php esc_html_e( 'characters', 'vigilante' ); ?>
                         </td>
                     </tr>
@@ -6492,27 +9024,27 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Password Requirements', 'vigilante' ); ?></th>
                         <td>
                             <label style="display:block;margin-bottom:5px;">
-                                <input type="checkbox" name="user_security[password_policy][require_uppercase]" value="1" <?php checked( ! empty( $pw_policy['require_uppercase'] ) ); ?>>
+                                <input type="checkbox" name="user_security[password_policy][require_uppercase]" <?php disabled( $this->network_field_locked( 'user_security[password_policy][require_uppercase]' ) ); ?> value="1" <?php checked( ! empty( $pw_policy['require_uppercase'] ) ); ?>>
                                 <?php esc_html_e( 'Require an uppercase letter (A-Z)', 'vigilante' ); ?>
                             </label>
                             <label style="display:block;margin-bottom:5px;">
-                                <input type="checkbox" name="user_security[password_policy][require_lowercase]" value="1" <?php checked( ! empty( $pw_policy['require_lowercase'] ) ); ?>>
+                                <input type="checkbox" name="user_security[password_policy][require_lowercase]" <?php disabled( $this->network_field_locked( 'user_security[password_policy][require_lowercase]' ) ); ?> value="1" <?php checked( ! empty( $pw_policy['require_lowercase'] ) ); ?>>
                                 <?php esc_html_e( 'Require a lowercase letter (a-z)', 'vigilante' ); ?>
                             </label>
                             <label style="display:block;margin-bottom:5px;">
-                                <input type="checkbox" name="user_security[password_policy][require_number]" value="1" <?php checked( ! empty( $pw_policy['require_number'] ) ); ?>>
+                                <input type="checkbox" name="user_security[password_policy][require_number]" <?php disabled( $this->network_field_locked( 'user_security[password_policy][require_number]' ) ); ?> value="1" <?php checked( ! empty( $pw_policy['require_number'] ) ); ?>>
                                 <?php esc_html_e( 'Require a number (0-9)', 'vigilante' ); ?>
                             </label>
                             <label style="display:block;margin-bottom:5px;">
-                                <input type="checkbox" name="user_security[password_policy][require_special]" value="1" <?php checked( ! empty( $pw_policy['require_special'] ) ); ?>>
+                                <input type="checkbox" name="user_security[password_policy][require_special]" <?php disabled( $this->network_field_locked( 'user_security[password_policy][require_special]' ) ); ?> value="1" <?php checked( ! empty( $pw_policy['require_special'] ) ); ?>>
                                 <?php esc_html_e( 'Require a special character (!, @, #, ...)', 'vigilante' ); ?>
                             </label>
                             <label style="display:block;margin-bottom:5px;">
-                                <input type="checkbox" name="user_security[password_policy][block_common]" value="1" <?php checked( ! empty( $pw_policy['block_common'] ) ); ?>>
+                                <input type="checkbox" name="user_security[password_policy][block_common]" <?php disabled( $this->network_field_locked( 'user_security[password_policy][block_common]' ) ); ?> value="1" <?php checked( ! empty( $pw_policy['block_common'] ) ); ?>>
                                 <?php esc_html_e( 'Reject well-known common passwords', 'vigilante' ); ?>
                             </label>
                             <label style="display:block;margin-bottom:5px;">
-                                <input type="checkbox" name="user_security[password_policy][block_username]" value="1" <?php checked( ! empty( $pw_policy['block_username'] ) ); ?>>
+                                <input type="checkbox" name="user_security[password_policy][block_username]" <?php disabled( $this->network_field_locked( 'user_security[password_policy][block_username]' ) ); ?> value="1" <?php checked( ! empty( $pw_policy['block_username'] ) ); ?>>
                                 <?php esc_html_e( 'Do not allow the username inside the password', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'These rules apply only while "Enforce Strong Passwords" is on. Turn off individual rules to allow, for example, long passphrases without numbers or symbols.', 'vigilante' ); ?></p>
@@ -6524,7 +9056,7 @@ class Vigilante_Admin {
                             <?php $this->list_sentinel( 'user_security[password_policy][affected_roles]' ); ?>
                             <?php foreach ( wp_roles()->get_names() as $role_slug => $role_name ) : ?>
                             <label style="display:block;margin-bottom:5px;">
-                                <input type="checkbox" name="user_security[password_policy][affected_roles][]" value="<?php echo esc_attr( $role_slug ); ?>" <?php checked( empty( $pw_policy_roles ) || in_array( $role_slug, $pw_policy_roles, true ) ); ?>>
+                                <input type="checkbox" name="user_security[password_policy][affected_roles][]" <?php disabled( $this->network_field_locked( 'user_security[password_policy][affected_roles][]' ) ); ?> value="<?php echo esc_attr( $role_slug ); ?>" <?php checked( empty( $pw_policy_roles ) || in_array( $role_slug, $pw_policy_roles, true ) ); ?>>
                                 <?php echo esc_html( translate_user_role( $role_name ) ); ?>
                             </label>
                             <?php endforeach; ?>
@@ -6535,7 +9067,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Block Author Scanning', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[block_author_scanning]" value="1" <?php checked( ! empty( $options['block_author_scanning'] ) ); ?>>
+                                <input type="checkbox" name="user_security[block_author_scanning]" <?php disabled( $this->network_field_locked( 'user_security[block_author_scanning]' ) ); ?> value="1" <?php checked( ! empty( $options['block_author_scanning'] ) ); ?>>
                                 <?php esc_html_e( 'Prevent username discovery via ?author=N URLs', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6544,7 +9076,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Display Name Protection', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[prevent_display_name_login_match]" value="1" <?php checked( ! empty( $options['prevent_display_name_login_match'] ) ); ?>>
+                                <input type="checkbox" name="user_security[prevent_display_name_login_match]" <?php disabled( $this->network_field_locked( 'user_security[prevent_display_name_login_match]' ) ); ?> value="1" <?php checked( ! empty( $options['prevent_display_name_login_match'] ) ); ?>>
                                 <?php esc_html_e( 'Prevent users from saving a display name that matches their login username', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'The display name is publicly visible and should not reveal the login username.', 'vigilante' ); ?></p>
@@ -6558,7 +9090,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Admin monitoring', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Receive email alerts when administrator accounts are modified. All events are always logged to the Security Audit.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -6566,7 +9098,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'New Administrator Alert', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[admin_monitoring][alert_new_admin]" value="1" <?php checked( ! empty( $monitoring['alert_new_admin'] ) ); ?>>
+                                <input type="checkbox" name="user_security[admin_monitoring][alert_new_admin]" <?php disabled( $this->network_field_locked( 'user_security[admin_monitoring][alert_new_admin]' ) ); ?> value="1" <?php checked( ! empty( $monitoring['alert_new_admin'] ) ); ?>>
                                 <?php esc_html_e( 'Send email alert when a new administrator account is created', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6575,7 +9107,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Admin Email Change Alert', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[admin_monitoring][alert_admin_email_change]" value="1" <?php checked( ! empty( $monitoring['alert_admin_email_change'] ) ); ?>>
+                                <input type="checkbox" name="user_security[admin_monitoring][alert_admin_email_change]" <?php disabled( $this->network_field_locked( 'user_security[admin_monitoring][alert_admin_email_change]' ) ); ?> value="1" <?php checked( ! empty( $monitoring['alert_admin_email_change'] ) ); ?>>
                                 <?php esc_html_e( 'Send email alert when an administrator email address is changed', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6584,7 +9116,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Permission Elevation Alert', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[admin_monitoring][alert_permission_elevation]" value="1" <?php checked( ! empty( $monitoring['alert_permission_elevation'] ) ); ?>>
+                                <input type="checkbox" name="user_security[admin_monitoring][alert_permission_elevation]" <?php disabled( $this->network_field_locked( 'user_security[admin_monitoring][alert_permission_elevation]' ) ); ?> value="1" <?php checked( ! empty( $monitoring['alert_permission_elevation'] ) ); ?>>
                                 <?php esc_html_e( 'Send email alert when a user is elevated to administrator role', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6593,7 +9125,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Admin Password Change Alert', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[admin_monitoring][alert_admin_password_change]" value="1" <?php checked( ! empty( $monitoring['alert_admin_password_change'] ) ); ?>>
+                                <input type="checkbox" name="user_security[admin_monitoring][alert_admin_password_change]" <?php disabled( $this->network_field_locked( 'user_security[admin_monitoring][alert_admin_password_change]' ) ); ?> value="1" <?php checked( ! empty( $monitoring['alert_admin_password_change'] ) ); ?>>
                                 <?php esc_html_e( 'Send email alert when an administrator password is changed', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6616,7 +9148,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Registration approval', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Require manual approval for new user registrations.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -6624,7 +9156,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Enable Registration Approval', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[registration_approval][enabled]" value="1" <?php checked( ! empty( $registration['enabled'] ) ); ?>>
+                                <input type="checkbox" name="user_security[registration_approval][enabled]" <?php disabled( $this->network_field_locked( 'user_security[registration_approval][enabled]' ) ); ?> value="1" <?php checked( ! empty( $registration['enabled'] ) ); ?>>
                                 <?php esc_html_e( 'New users must be approved by an administrator before they can log in', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6633,7 +9165,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Notify Admin', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[registration_approval][notify_admin]" value="1" <?php checked( ! empty( $registration['notify_admin'] ) ); ?>>
+                                <input type="checkbox" name="user_security[registration_approval][notify_admin]" <?php disabled( $this->network_field_locked( 'user_security[registration_approval][notify_admin]' ) ); ?> value="1" <?php checked( ! empty( $registration['notify_admin'] ) ); ?>>
                                 <?php esc_html_e( 'Send email notification when a new user registers', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'Disable on high-traffic sites to avoid email overload.', 'vigilante' ); ?></p>
@@ -6642,7 +9174,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-user-security-registration-approval-auto-reject-days"><?php esc_html_e( 'Auto-reject After', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-user-security-registration-approval-auto-reject-days" type="number" name="user_security[registration_approval][auto_reject_days]" value="<?php echo esc_attr( $registration['auto_reject_days'] ?? 0 ); ?>" min="0" max="365" class="small-text">
+                            <input id="vigilante-f-user-security-registration-approval-auto-reject-days" type="number" name="user_security[registration_approval][auto_reject_days]" <?php disabled( $this->network_field_locked( 'user_security[registration_approval][auto_reject_days]' ) ); ?> value="<?php echo esc_attr( $registration['auto_reject_days'] ?? 0 ); ?>" min="0" max="365" class="small-text">
                             <?php esc_html_e( 'days (0 = never)', 'vigilante' ); ?>
                             <p class="description"><?php esc_html_e( 'Automatically reject pending registrations after this many days.', 'vigilante' ); ?></p>
                         </td>
@@ -6655,7 +9187,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Session limits', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Limit the number of simultaneous sessions per user.', 'vigilante' ); ?></p>
 
                 <?php if ( Vigilante_User_Security::session_limit_is_network_wide() ) : ?>
@@ -6671,7 +9203,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Enable Session Limits', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[session_limits][enabled]" value="1" <?php checked( ! empty( $session_limits['enabled'] ) ); ?>>
+                                <input type="checkbox" name="user_security[session_limits][enabled]" <?php disabled( $this->network_field_locked( 'user_security[session_limits][enabled]' ) ); ?> value="1" <?php checked( ! empty( $session_limits['enabled'] ) ); ?>>
                                 <?php esc_html_e( 'Limit the number of active sessions per user', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6679,14 +9211,14 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-user-security-session-limits-max-sessions"><?php esc_html_e( 'Maximum Sessions', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-user-security-session-limits-max-sessions" type="number" name="user_security[session_limits][max_sessions]" value="<?php echo esc_attr( $session_limits['max_sessions'] ?? 3 ); ?>" min="1" max="10" class="small-text">
+                            <input id="vigilante-f-user-security-session-limits-max-sessions" type="number" name="user_security[session_limits][max_sessions]" <?php disabled( $this->network_field_locked( 'user_security[session_limits][max_sessions]' ) ); ?> value="<?php echo esc_attr( $session_limits['max_sessions'] ?? 3 ); ?>" min="1" max="10" class="small-text">
                             <?php esc_html_e( 'sessions per user', 'vigilante' ); ?>
                         </td>
                     </tr>
                     <tr>
                         <th scope="row"><label for="vigilante-f-user-security-session-limits-behavior"><?php esc_html_e( 'When Limit Exceeded', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-user-security-session-limits-behavior" name="user_security[session_limits][behavior]">
+                            <select id="vigilante-f-user-security-session-limits-behavior" name="user_security[session_limits][behavior]" <?php disabled( $this->network_field_locked( 'user_security[session_limits][behavior]' ) ); ?>>
                                 <option value="block_new" <?php selected( ( $session_limits['behavior'] ?? 'close_oldest' ), 'block_new' ); ?>><?php esc_html_e( 'Block new login', 'vigilante' ); ?></option>
                                 <option value="close_oldest" <?php selected( ( $session_limits['behavior'] ?? 'close_oldest' ), 'close_oldest' ); ?>><?php esc_html_e( 'Close oldest session', 'vigilante' ); ?></option>
                             </select>
@@ -6697,7 +9229,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Exclude Administrators', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[session_limits][exclude_admins]" value="1" <?php checked( ! empty( $session_limits['exclude_admins'] ) ); ?>>
+                                <input type="checkbox" name="user_security[session_limits][exclude_admins]" <?php disabled( $this->network_field_locked( 'user_security[session_limits][exclude_admins]' ) ); ?> value="1" <?php checked( ! empty( $session_limits['exclude_admins'] ) ); ?>>
                                 <?php esc_html_e( 'Do not apply session limits to administrators', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6710,7 +9242,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Password expiration', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Force users to change their password periodically.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -6718,7 +9250,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Enable Password Expiration', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[password_expiration][enabled]" value="1" <?php checked( ! empty( $password_exp['enabled'] ) ); ?>>
+                                <input type="checkbox" name="user_security[password_expiration][enabled]" <?php disabled( $this->network_field_locked( 'user_security[password_expiration][enabled]' ) ); ?> value="1" <?php checked( ! empty( $password_exp['enabled'] ) ); ?>>
                                 <?php esc_html_e( 'Force password change after a set number of days', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6726,7 +9258,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-user-security-password-expiration-expire-days"><?php esc_html_e( 'Expire After', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-user-security-password-expiration-expire-days" type="number" name="user_security[password_expiration][expire_days]" value="<?php echo esc_attr( $password_exp['expire_days'] ?? 90 ); ?>" min="7" max="365" class="small-text">
+                            <input id="vigilante-f-user-security-password-expiration-expire-days" type="number" name="user_security[password_expiration][expire_days]" <?php disabled( $this->network_field_locked( 'user_security[password_expiration][expire_days]' ) ); ?> value="<?php echo esc_attr( $password_exp['expire_days'] ?? 90 ); ?>" min="7" max="365" class="small-text">
                             <?php esc_html_e( 'days', 'vigilante' ); ?>
                             <p class="description"><?php esc_html_e( 'PCI-DSS recommends 90 days.', 'vigilante' ); ?></p>
                         </td>
@@ -6734,7 +9266,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-user-security-password-expiration-warning-days"><?php esc_html_e( 'Warning Period', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-user-security-password-expiration-warning-days" type="number" name="user_security[password_expiration][warning_days]" value="<?php echo esc_attr( $password_exp['warning_days'] ?? 14 ); ?>" min="1" max="30" class="small-text">
+                            <input id="vigilante-f-user-security-password-expiration-warning-days" type="number" name="user_security[password_expiration][warning_days]" <?php disabled( $this->network_field_locked( 'user_security[password_expiration][warning_days]' ) ); ?> value="<?php echo esc_attr( $password_exp['warning_days'] ?? 14 ); ?>" min="1" max="30" class="small-text">
                             <?php esc_html_e( 'days before expiration', 'vigilante' ); ?>
                             <p class="description"><?php esc_html_e( 'Show warning notice this many days before password expires.', 'vigilante' ); ?></p>
                         </td>
@@ -6742,7 +9274,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-user-security-password-expiration-password-history"><?php esc_html_e( 'Password History', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-user-security-password-expiration-password-history" type="number" name="user_security[password_expiration][password_history]" value="<?php echo esc_attr( $password_exp['password_history'] ?? 3 ); ?>" min="0" max="24" class="small-text">
+                            <input id="vigilante-f-user-security-password-expiration-password-history" type="number" name="user_security[password_expiration][password_history]" <?php disabled( $this->network_field_locked( 'user_security[password_expiration][password_history]' ) ); ?> value="<?php echo esc_attr( $password_exp['password_history'] ?? 3 ); ?>" min="0" max="24" class="small-text">
                             <?php esc_html_e( 'passwords to remember', 'vigilante' ); ?>
                             <p class="description"><?php esc_html_e( 'Prevent reusing recent passwords. Set to 0 to disable.', 'vigilante' ); ?></p>
                         </td>
@@ -6751,7 +9283,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Email Reminder', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[password_expiration][send_reminder]" value="1" <?php checked( ! empty( $password_exp['send_reminder'] ) ); ?>>
+                                <input type="checkbox" name="user_security[password_expiration][send_reminder]" <?php disabled( $this->network_field_locked( 'user_security[password_expiration][send_reminder]' ) ); ?> value="1" <?php checked( ! empty( $password_exp['send_reminder'] ) ); ?>>
                                 <?php esc_html_e( 'Send email reminder when password is about to expire', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'The reminder is sent once when the warning period starts, using the same number of days configured above.', 'vigilante' ); ?></p>
@@ -6767,7 +9299,7 @@ class Vigilante_Admin {
                             foreach ( $all_roles as $role_slug => $role_name ) :
                             ?>
                             <label style="display: block; margin-bottom: 5px;">
-                                <input type="checkbox" name="user_security[password_expiration][affected_roles][]" value="<?php echo esc_attr( $role_slug ); ?>" <?php checked( in_array( $role_slug, $affected_roles, true ) ); ?>>
+                                <input type="checkbox" name="user_security[password_expiration][affected_roles][]" <?php disabled( $this->network_field_locked( 'user_security[password_expiration][affected_roles][]' ) ); ?> value="<?php echo esc_attr( $role_slug ); ?>" <?php checked( in_array( $role_slug, $affected_roles, true ) ); ?>>
                                 <?php echo esc_html( translate_user_role( $role_name ) ); ?>
                             </label>
                             <?php endforeach; ?>
@@ -6798,7 +9330,7 @@ class Vigilante_Admin {
                                     <div class="vigilante-pwexp-excluded-user" data-user-id="<?php echo esc_attr( $pwexp_excluded_id ); ?>">
                                         <span class="user-display"><?php echo esc_html( $excluded_user->display_name . ' (' . $excluded_user->user_email . ')' ); ?></span>
                                         <button type="button" class="remove-user" aria-label="<?php esc_attr_e( 'Remove', 'vigilante' ); ?>">&times;</button>
-                                        <input type="hidden" name="user_security[password_expiration][excluded_users][]" value="<?php echo esc_attr( $pwexp_excluded_id ); ?>">
+                                        <input type="hidden" name="user_security[password_expiration][excluded_users][]" <?php disabled( $this->network_field_locked( 'user_security[password_expiration][excluded_users][]' ) ); ?> value="<?php echo esc_attr( $pwexp_excluded_id ); ?>">
                                     </div>
                                     <?php endforeach; ?>
                                 </div>
@@ -6814,7 +9346,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Email verification', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Require new users to verify their email address before logging in.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -6822,7 +9354,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Enable Email Verification', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[email_verification][enabled]" value="1" <?php checked( ! empty( $email_verify['enabled'] ) ); ?>>
+                                <input type="checkbox" name="user_security[email_verification][enabled]" <?php disabled( $this->network_field_locked( 'user_security[email_verification][enabled]' ) ); ?> value="1" <?php checked( ! empty( $email_verify['enabled'] ) ); ?>>
                                 <?php esc_html_e( 'New users must verify their email before logging in', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6830,7 +9362,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-user-security-email-verification-token-expiry-hours"><?php esc_html_e( 'Link Expiration', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-user-security-email-verification-token-expiry-hours" type="number" name="user_security[email_verification][token_expiry_hours]" value="<?php echo esc_attr( $email_verify['token_expiry_hours'] ?? 24 ); ?>" min="1" max="168" class="small-text">
+                            <input id="vigilante-f-user-security-email-verification-token-expiry-hours" type="number" name="user_security[email_verification][token_expiry_hours]" <?php disabled( $this->network_field_locked( 'user_security[email_verification][token_expiry_hours]' ) ); ?> value="<?php echo esc_attr( $email_verify['token_expiry_hours'] ?? 24 ); ?>" min="1" max="168" class="small-text">
                             <?php esc_html_e( 'hours', 'vigilante' ); ?>
                         </td>
                     </tr>
@@ -6838,7 +9370,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Allow Resend', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="user_security[email_verification][allow_resend]" value="1" <?php checked( ! empty( $email_verify['allow_resend'] ) ); ?>>
+                                <input type="checkbox" name="user_security[email_verification][allow_resend]" <?php disabled( $this->network_field_locked( 'user_security[email_verification][allow_resend]' ) ); ?> value="1" <?php checked( ! empty( $email_verify['allow_resend'] ) ); ?>>
                                 <?php esc_html_e( 'Allow users to request a new verification email', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -6846,7 +9378,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-user-security-email-verification-auto-delete-days"><?php esc_html_e( 'Auto-delete Unverified', 'vigilante' ); ?></label></th>
                         <td>
-                            <input id="vigilante-f-user-security-email-verification-auto-delete-days" type="number" name="user_security[email_verification][auto_delete_days]" value="<?php echo esc_attr( $email_verify['auto_delete_days'] ?? 7 ); ?>" min="0" max="365" class="small-text">
+                            <input id="vigilante-f-user-security-email-verification-auto-delete-days" type="number" name="user_security[email_verification][auto_delete_days]" <?php disabled( $this->network_field_locked( 'user_security[email_verification][auto_delete_days]' ) ); ?> value="<?php echo esc_attr( $email_verify['auto_delete_days'] ?? 7 ); ?>" min="0" max="365" class="small-text">
                             <?php esc_html_e( 'days (0 = never)', 'vigilante' ); ?>
                             <p class="description"><?php esc_html_e( 'Automatically delete users who never verify their email.', 'vigilante' ); ?></p>
                         </td>
@@ -6854,14 +9386,7 @@ class Vigilante_Admin {
                 </table>
             </div>
 
-            <p class="submit vigilante-submit-buttons">
-                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
-                </button>
-                <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
-                </button>
-            </p>
+            <?php $this->render_form_buttons( 'user_security' ); ?>
         </form>
 
         <!-- ============================================================
@@ -7228,7 +9753,7 @@ class Vigilante_Admin {
         ?>
         <form class="vigilante-settings-form <?php echo $is_disabled ? 'vigilante-form-disabled' : ''; ?>" data-section="wp_hardening" <?php echo $is_disabled ? 'inert' : ''; ?>>
             <!-- Database Hardening (outside form save flow - uses its own AJAX action) -->
-            <?php $vg_shared_locked = $this->shared_files_locked(); ?>
+            <?php $vg_shared_locked = $this->legacy_shared_lock(); ?>
             <?php $this->render_shared_files_notice(); ?>
             <?php
             $db_prefix = new Vigilante_Database_Prefix();
@@ -7242,7 +9767,7 @@ class Vigilante_Admin {
                     <?php esc_html_e( 'Database Hardening', 'vigilante' ); ?>
                     <span class="vigilante-method-badge database"><?php esc_html_e( 'Database', 'vigilante' ); ?></span>
                     <span class="vigilante-method-badge config"><?php esc_html_e( 'WP-CONFIG', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Change the database table prefix to prevent SQL injection attacks that target default WordPress tables.', 'vigilante' ); ?></p>
 
 
@@ -7309,7 +9834,7 @@ class Vigilante_Admin {
 
             <!-- wp-config Security -->
             <?php
-            $vg_shared_locked = $this->shared_files_locked();
+            $vg_shared_locked = $this->legacy_shared_lock();
             // Paint what is actually in force, not this site's unused copy.
             $vg_local_options = $options;
             $options = $this->get_section_for_display( 'wp_hardening' );
@@ -7319,7 +9844,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'wp-config.php Security', 'vigilante' ); ?>
                     <span class="vigilante-method-badge config"><?php esc_html_e( 'WP-CONFIG', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Security constants added directly to wp-config.php file.', 'vigilante' ); ?></p>
                 <div class="vigilante-wpconfig-notice-slot"><?php $this->render_wpconfig_write_notice(); ?></div>
 
@@ -7328,7 +9853,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Disable File Editor', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[disallow_file_edit]" value="1" <?php checked( ! empty( $options['disallow_file_edit'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[disallow_file_edit]" <?php disabled( $this->network_field_locked( 'wp_hardening[disallow_file_edit]' ) ); ?> value="1" <?php checked( ! empty( $options['disallow_file_edit'] ) ); ?>>
                                 <?php esc_html_e( 'Disable plugin and theme editor in admin (DISALLOW_FILE_EDIT)', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7337,7 +9862,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Disable File Modifications', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[disallow_file_mods]" value="1" <?php checked( ! empty( $options['disallow_file_mods'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[disallow_file_mods]" <?php disabled( $this->network_field_locked( 'wp_hardening[disallow_file_mods]' ) ); ?> value="1" <?php checked( ! empty( $options['disallow_file_mods'] ) ); ?>>
                                 <?php esc_html_e( 'Disable all file modifications including updates (DISALLOW_FILE_MODS)', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( '&#9888; Warning: This prevents automatic updates.', 'vigilante' ); ?></p>
@@ -7347,7 +9872,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Force SSL Admin', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[force_ssl_admin]" value="1" <?php checked( ! empty( $options['force_ssl_admin'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[force_ssl_admin]" <?php disabled( $this->network_field_locked( 'wp_hardening[force_ssl_admin]' ) ); ?> value="1" <?php checked( ! empty( $options['force_ssl_admin'] ) ); ?>>
                                 <?php esc_html_e( 'Force HTTPS for admin area (FORCE_SSL_ADMIN)', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( '&#9888; Warning: Only enable if your site fully supports HTTPS.', 'vigilante' ); ?></p>
@@ -7357,7 +9882,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Hide PHP errors from visitors', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[wp_debug]" value="1" <?php checked( ! empty( $options['wp_debug'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[wp_debug]" <?php disabled( $this->network_field_locked( 'wp_hardening[wp_debug]' ) ); ?> value="1" <?php checked( ! empty( $options['wp_debug'] ) ); ?>>
                                 <?php esc_html_e( 'Prevents PHP errors and warnings from being displayed publicly. Also avoids exposing a debug.log file in wp-content/ that could leak paths and code. Uncheck only on development or staging sites.', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7366,7 +9891,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Disable WP Cron', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[disable_wp_cron]" value="1" <?php checked( ! empty( $options['disable_wp_cron'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[disable_wp_cron]" <?php disabled( $this->network_field_locked( 'wp_hardening[disable_wp_cron]' ) ); ?> value="1" <?php checked( ! empty( $options['disable_wp_cron'] ) ); ?>>
                                 <?php esc_html_e( 'Disable WordPress\'s page-view cron trigger (DISABLE_WP_CRON)', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php
@@ -7388,7 +9913,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'XML-RPC', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'The legacy remote interface. It is what the WordPress mobile app, Jetpack and remote managers talk to, and also the way pingback amplification and password guessing reach a site.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -7396,7 +9921,7 @@ class Vigilante_Admin {
                         <th scope="row"><label for="vigilante-f-wp-hardening-xmlrpc-mode"><?php esc_html_e( 'XML-RPC access', 'vigilante' ); ?></label></th>
                         <td>
                             <?php $vig_xmlrpc_mode = Vigilante_Comment_Security::resolve_xmlrpc_mode( $this->settings ); ?>
-                            <select id="vigilante-f-wp-hardening-xmlrpc-mode" name="wp_hardening[xmlrpc_mode]">
+                            <select id="vigilante-f-wp-hardening-xmlrpc-mode" name="wp_hardening[xmlrpc_mode]" <?php disabled( $this->network_field_locked( 'wp_hardening[xmlrpc_mode]' ) ); ?>>
                                 <option value="none" <?php selected( $vig_xmlrpc_mode, 'none' ); ?>>
                                     <?php esc_html_e( 'Leave XML-RPC enabled', 'vigilante' ); ?>
                                 </option>
@@ -7418,7 +9943,7 @@ class Vigilante_Admin {
                     <?php esc_html_e( 'Comment Security', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
                     <span class="vigilante-method-badge settings"><?php esc_html_e( 'Settings', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Comment protection using WordPress settings and PHP hooks.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -7426,7 +9951,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Disable Pingbacks', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[disable_pingbacks]" value="1" <?php checked( ! empty( $options['disable_pingbacks'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[disable_pingbacks]" <?php disabled( $this->network_field_locked( 'wp_hardening[disable_pingbacks]' ) ); ?> value="1" <?php checked( ! empty( $options['disable_pingbacks'] ) ); ?>>
                                 <?php esc_html_e( 'Disable pingbacks (commonly exploited for DDoS)', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7435,7 +9960,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Disable Trackbacks', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[disable_trackbacks]" value="1" <?php checked( ! empty( $options['disable_trackbacks'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[disable_trackbacks]" <?php disabled( $this->network_field_locked( 'wp_hardening[disable_trackbacks]' ) ); ?> value="1" <?php checked( ! empty( $options['disable_trackbacks'] ) ); ?>>
                                 <?php esc_html_e( 'Disable trackbacks (rarely used legitimately)', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7444,7 +9969,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Require Moderation', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[require_comment_moderation]" value="1" <?php checked( ! empty( $options['require_comment_moderation'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[require_comment_moderation]" <?php disabled( $this->network_field_locked( 'wp_hardening[require_comment_moderation]' ) ); ?> value="1" <?php checked( ! empty( $options['require_comment_moderation'] ) ); ?>>
                                 <?php esc_html_e( 'All comments must be manually approved', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7453,10 +9978,10 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Close Old Comments', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[close_old_comments]" value="1" <?php checked( ! empty( $options['close_old_comments'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[close_old_comments]" <?php disabled( $this->network_field_locked( 'wp_hardening[close_old_comments]' ) ); ?> value="1" <?php checked( ! empty( $options['close_old_comments'] ) ); ?>>
                                 <?php esc_html_e( 'Automatically close comments on old posts after', 'vigilante' ); ?>
                             </label>
-                            <input type="number" id="vigilante-f-wp-hardening-close-comments-after-days" name="wp_hardening[close_comments_after_days]" value="<?php echo esc_attr( $options['close_comments_after_days'] ?? 30 ); ?>" min="1" max="365" class="small-text">
+                            <input type="number" id="vigilante-f-wp-hardening-close-comments-after-days" name="wp_hardening[close_comments_after_days]" <?php disabled( $this->network_field_locked( 'wp_hardening[close_comments_after_days]' ) ); ?> value="<?php echo esc_attr( $options['close_comments_after_days'] ?? 30 ); ?>" min="1" max="365" class="small-text">
                             <label for="vigilante-f-wp-hardening-close-comments-after-days"><?php esc_html_e( 'days', 'vigilante' ); ?></label>
                         </td>
                     </tr>
@@ -7464,7 +9989,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Honeypot Protection', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[honeypot_comments]" value="1" <?php checked( ! empty( $options['honeypot_comments'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[honeypot_comments]" <?php disabled( $this->network_field_locked( 'wp_hardening[honeypot_comments]' ) ); ?> value="1" <?php checked( ! empty( $options['honeypot_comments'] ) ); ?>>
                                 <?php esc_html_e( 'Add hidden honeypot field to catch bots', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7477,7 +10002,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Header Cleanup', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Remove meta tags from HTML head.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -7485,7 +10010,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Remove Generator', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[remove_wp_generator]" value="1" <?php checked( ! empty( $options['remove_wp_generator'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[remove_wp_generator]" <?php disabled( $this->network_field_locked( 'wp_hardening[remove_wp_generator]' ) ); ?> value="1" <?php checked( ! empty( $options['remove_wp_generator'] ) ); ?>>
                                 <?php esc_html_e( 'Remove WordPress version from HTML head', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7494,7 +10019,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Remove version from assets', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[remove_wp_version_assets]" value="1" <?php checked( ! empty( $options['remove_wp_version_assets'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[remove_wp_version_assets]" <?php disabled( $this->network_field_locked( 'wp_hardening[remove_wp_version_assets]' ) ); ?> value="1" <?php checked( ! empty( $options['remove_wp_version_assets'] ) ); ?>>
                                 <?php esc_html_e( 'Remove WordPress version from script/style URLs (?ver=)', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'Hides the exact WordPress version that would otherwise leak in every enqueued asset URL. Versions added by plugins or themes are kept untouched.', 'vigilante' ); ?></p>
@@ -7504,7 +10029,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Remove RSD Link', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[remove_rsd_link]" value="1" <?php checked( ! empty( $options['remove_rsd_link'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[remove_rsd_link]" <?php disabled( $this->network_field_locked( 'wp_hardening[remove_rsd_link]' ) ); ?> value="1" <?php checked( ! empty( $options['remove_rsd_link'] ) ); ?>>
                                 <?php esc_html_e( 'Remove Really Simple Discovery link', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7513,7 +10038,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Remove WLW Manifest', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[remove_wlw_manifest]" value="1" <?php checked( ! empty( $options['remove_wlw_manifest'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[remove_wlw_manifest]" <?php disabled( $this->network_field_locked( 'wp_hardening[remove_wlw_manifest]' ) ); ?> value="1" <?php checked( ! empty( $options['remove_wlw_manifest'] ) ); ?>>
                                 <?php esc_html_e( 'Remove Windows Live Writer manifest link', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7522,7 +10047,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Remove Shortlink', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[remove_shortlink]" value="1" <?php checked( ! empty( $options['remove_shortlink'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[remove_shortlink]" <?php disabled( $this->network_field_locked( 'wp_hardening[remove_shortlink]' ) ); ?> value="1" <?php checked( ! empty( $options['remove_shortlink'] ) ); ?>>
                                 <?php esc_html_e( 'Remove shortlink tag from header', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7531,7 +10056,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Remove REST API Link', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[remove_rest_api_link]" value="1" <?php checked( ! empty( $options['remove_rest_api_link'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[remove_rest_api_link]" <?php disabled( $this->network_field_locked( 'wp_hardening[remove_rest_api_link]' ) ); ?> value="1" <?php checked( ! empty( $options['remove_rest_api_link'] ) ); ?>>
                                 <?php esc_html_e( 'Remove REST API discovery link from header', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( '&#9888; Notice: Some plugins may need this link.', 'vigilante' ); ?></p>
@@ -7545,7 +10070,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'RSS Feed Settings', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Control RSS/Atom feeds.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -7553,7 +10078,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Disable Feeds', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[disable_feeds]" value="1" <?php checked( ! empty( $options['disable_feeds'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[disable_feeds]" <?php disabled( $this->network_field_locked( 'wp_hardening[disable_feeds]' ) ); ?> value="1" <?php checked( ! empty( $options['disable_feeds'] ) ); ?>>
                                 <?php esc_html_e( 'Completely disable RSS/Atom feeds', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7562,7 +10087,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Disable If No Content', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[disable_if_no_content]" value="1" <?php checked( ! empty( $options['disable_if_no_content'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[disable_if_no_content]" <?php disabled( $this->network_field_locked( 'wp_hardening[disable_if_no_content]' ) ); ?> value="1" <?php checked( ! empty( $options['disable_if_no_content'] ) ); ?>>
                                 <?php esc_html_e( 'Only disable feeds if site has no published posts', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7571,7 +10096,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Remove Feed Version', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="wp_hardening[remove_feed_version]" value="1" <?php checked( ! empty( $options['remove_feed_version'] ) ); ?>>
+                                <input type="checkbox" name="wp_hardening[remove_feed_version]" <?php disabled( $this->network_field_locked( 'wp_hardening[remove_feed_version]' ) ); ?> value="1" <?php checked( ! empty( $options['remove_feed_version'] ) ); ?>>
                                 <?php esc_html_e( 'Remove WordPress version from feed generator tag', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -7579,14 +10104,7 @@ class Vigilante_Admin {
                 </table>
             </div>
 
-            <p class="submit vigilante-submit-buttons">
-                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
-                </button>
-                <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
-                </button>
-            </p>
+            <?php $this->render_form_buttons( 'wp_hardening' ); ?>
         </form>
         <?php
     }
@@ -7604,17 +10122,17 @@ class Vigilante_Admin {
                     <?php esc_html_e( 'Security Audit Settings', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
                     <span class="vigilante-method-badge database"><?php esc_html_e( 'Database', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Security event logging and auditing.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
                     <tr>
                         <th scope="row"><?php esc_html_e( 'Retention', 'vigilante' ); ?></th>
                         <td>
-                            <input type="number" id="vigilante-f-activity-log-retention-days" name="activity_log[retention_days]" value="<?php echo esc_attr( $options['retention_days'] ?? 30 ); ?>" min="7" max="365" class="small-text">
+                            <input type="number" id="vigilante-f-activity-log-retention-days" name="activity_log[retention_days]" <?php disabled( $this->network_field_locked( 'activity_log[retention_days]' ) ); ?> value="<?php echo esc_attr( $options['retention_days'] ?? 30 ); ?>" min="7" max="365" class="small-text">
                             <label for="vigilante-f-activity-log-retention-days"><?php esc_html_e( 'days', 'vigilante' ); ?></label>
                             &nbsp;&nbsp;
-                            <input type="number" id="vigilante-f-activity-log-max-entries" name="activity_log[max_entries]" value="<?php echo esc_attr( $options['max_entries'] ?? 10000 ); ?>" min="100" max="100000" step="100" class="small-text">
+                            <input type="number" id="vigilante-f-activity-log-max-entries" name="activity_log[max_entries]" <?php disabled( $this->network_field_locked( 'activity_log[max_entries]' ) ); ?> value="<?php echo esc_attr( $options['max_entries'] ?? 10000 ); ?>" min="100" max="100000" step="100" class="small-text">
                             <label for="vigilante-f-activity-log-max-entries"><?php esc_html_e( 'max entries', 'vigilante' ); ?></label>
                             <p class="description"><?php esc_html_e( 'Whichever limit is reached first takes effect. Changes apply immediately on save; daily maintenance also enforces these limits automatically.', 'vigilante' ); ?></p>
                         </td>
@@ -7623,16 +10141,16 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Events to Log', 'vigilante' ); ?></th>
                         <td>
                             <fieldset style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:6px 24px; max-width:600px;">
-                                <label><input type="checkbox" name="activity_log[log_logins]" value="1" <?php checked( ! empty( $options['log_logins'] ) ); ?>> <?php esc_html_e( 'Successful logins', 'vigilante' ); ?></label>
-                                <label><input type="checkbox" name="activity_log[log_failed_logins]" value="1" <?php checked( ! empty( $options['log_failed_logins'] ) ); ?>> <?php esc_html_e( 'Failed login attempts', 'vigilante' ); ?></label>
-                                <label><input type="checkbox" name="activity_log[log_user_changes]" value="1" <?php checked( ! empty( $options['log_user_changes'] ) ); ?>> <?php esc_html_e( 'User changes', 'vigilante' ); ?></label>
-                                <label><input type="checkbox" name="activity_log[log_post_changes]" value="1" <?php checked( ! empty( $options['log_post_changes'] ) ); ?>> <?php esc_html_e( 'Content changes', 'vigilante' ); ?></label>
-                                <label><input type="checkbox" name="activity_log[log_plugin_changes]" value="1" <?php checked( ! empty( $options['log_plugin_changes'] ) ); ?>> <?php esc_html_e( 'Plugin changes', 'vigilante' ); ?></label>
-                                <label><input type="checkbox" name="activity_log[log_theme_changes]" value="1" <?php checked( ! empty( $options['log_theme_changes'] ) ); ?>> <?php esc_html_e( 'Theme changes', 'vigilante' ); ?></label>
-                                <label><input type="checkbox" name="activity_log[log_comments]" value="1" <?php checked( ! empty( $options['log_comments'] ) ); ?>> <?php esc_html_e( 'Comment changes', 'vigilante' ); ?></label>
-                                <label><input type="checkbox" name="activity_log[log_media]" value="1" <?php checked( ! empty( $options['log_media'] ) ); ?>> <?php esc_html_e( 'Media uploads/deletions', 'vigilante' ); ?></label>
-                                <label><input type="checkbox" name="activity_log[log_file_changes]" value="1" <?php checked( ! empty( $options['log_file_changes'] ) ); ?>> <?php esc_html_e( 'File integrity events', 'vigilante' ); ?></label>
-                                <label><input type="checkbox" name="activity_log[log_option_changes]" value="1" <?php checked( ! empty( $options['log_option_changes'] ) ); ?>> <?php esc_html_e( 'WordPress option changes', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_logins]" <?php disabled( $this->network_field_locked( 'activity_log[log_logins]' ) ); ?> value="1" <?php checked( ! empty( $options['log_logins'] ) ); ?>> <?php esc_html_e( 'Successful logins', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_failed_logins]" <?php disabled( $this->network_field_locked( 'activity_log[log_failed_logins]' ) ); ?> value="1" <?php checked( ! empty( $options['log_failed_logins'] ) ); ?>> <?php esc_html_e( 'Failed login attempts', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_user_changes]" <?php disabled( $this->network_field_locked( 'activity_log[log_user_changes]' ) ); ?> value="1" <?php checked( ! empty( $options['log_user_changes'] ) ); ?>> <?php esc_html_e( 'User changes', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_post_changes]" <?php disabled( $this->network_field_locked( 'activity_log[log_post_changes]' ) ); ?> value="1" <?php checked( ! empty( $options['log_post_changes'] ) ); ?>> <?php esc_html_e( 'Content changes', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_plugin_changes]" <?php disabled( $this->network_field_locked( 'activity_log[log_plugin_changes]' ) ); ?> value="1" <?php checked( ! empty( $options['log_plugin_changes'] ) ); ?>> <?php esc_html_e( 'Plugin changes', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_theme_changes]" <?php disabled( $this->network_field_locked( 'activity_log[log_theme_changes]' ) ); ?> value="1" <?php checked( ! empty( $options['log_theme_changes'] ) ); ?>> <?php esc_html_e( 'Theme changes', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_comments]" <?php disabled( $this->network_field_locked( 'activity_log[log_comments]' ) ); ?> value="1" <?php checked( ! empty( $options['log_comments'] ) ); ?>> <?php esc_html_e( 'Comment changes', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_media]" <?php disabled( $this->network_field_locked( 'activity_log[log_media]' ) ); ?> value="1" <?php checked( ! empty( $options['log_media'] ) ); ?>> <?php esc_html_e( 'Media uploads/deletions', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_file_changes]" <?php disabled( $this->network_field_locked( 'activity_log[log_file_changes]' ) ); ?> value="1" <?php checked( ! empty( $options['log_file_changes'] ) ); ?>> <?php esc_html_e( 'File integrity events', 'vigilante' ); ?></label>
+                                <label><input type="checkbox" name="activity_log[log_option_changes]" <?php disabled( $this->network_field_locked( 'activity_log[log_option_changes]' ) ); ?> value="1" <?php checked( ! empty( $options['log_option_changes'] ) ); ?>> <?php esc_html_e( 'WordPress option changes', 'vigilante' ); ?></label>
                             </fieldset>
                             <div class="notice notice-info inline" style="margin:10px 0 0;padding:8px 12px;">
                                 <p style="margin:0;">
@@ -7647,7 +10165,7 @@ class Vigilante_Admin {
                             <p class="description" style="margin-top:0;"><?php esc_html_e( 'When "WordPress option changes" is enabled, Vigilant tracks ~30 core WordPress settings (site URL, admin email, registration, active plugins, theme, comments, privacy, etc.). Use the field below to track additional options from other plugins.', 'vigilante' ); ?></p>
                             <br>
                             <label><?php esc_html_e( 'Additional options to track:', 'vigilante' ); ?></label><br>
-                            <textarea id="vigilante-f-activity-log-tracked-options" name="activity_log[tracked_options]" rows="3" cols="50" class="regular-text code" placeholder="woocommerce_&#10;seopress_&#10;wpforms_"><?php echo esc_textarea( implode( "\n", $options['tracked_options'] ?? array() ) ); ?></textarea>
+                            <textarea id="vigilante-f-activity-log-tracked-options" name="activity_log[tracked_options]" <?php disabled( $this->network_field_locked( 'activity_log[tracked_options]' ) ); ?> rows="3" cols="50" class="regular-text code" placeholder="woocommerce_&#10;seopress_&#10;wpforms_"><?php echo esc_textarea( implode( "\n", $options['tracked_options'] ?? array() ) ); ?></textarea>
                             <p class="description"><?php esc_html_e( 'One option name per line. Use a trailing underscore to match all options with that prefix (e.g. "woocommerce_" tracks all WooCommerce settings).', 'vigilante' ); ?></p>
                         </td>
                     </tr>
@@ -7657,13 +10175,18 @@ class Vigilante_Admin {
                             <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:16px; max-width:600px;">
                                 <div>
                                     <label for="vigilante-f-activity-log-excluded-users"><?php esc_html_e( 'Excluded user IDs:', 'vigilante' ); ?></label><br>
-                                    <textarea id="vigilante-f-activity-log-excluded-users" name="activity_log[excluded_users]" rows="3" cols="25"><?php echo esc_textarea( implode( "\n", $options['excluded_users'] ?? array() ) ); ?></textarea>
+                                    <textarea id="vigilante-f-activity-log-excluded-users" name="activity_log[excluded_users]" <?php disabled( $this->network_field_locked( 'activity_log[excluded_users]' ) ); ?> rows="3" cols="25"><?php echo esc_textarea( implode( "\n", $options['excluded_users'] ?? array() ) ); ?></textarea>
                                     <p class="description"><?php esc_html_e( 'One user ID per line. Actions by these users will not be logged.', 'vigilante' ); ?></p>
                                 </div>
                                 <div>
-                                    <label for="vigilante-f-activity-log-excluded-ips"><?php esc_html_e( 'Excluded IPs:', 'vigilante' ); ?></label><br>
-                                    <textarea id="vigilante-f-activity-log-excluded-ips" name="activity_log[excluded_ips]" rows="3" cols="25"><?php echo esc_textarea( implode( "\n", $options['excluded_ips'] ?? array() ) ); ?></textarea>
+                                    <?php if ( 'network' === $this->screen_context() ) : // G16: each site's own list. ?>
+                                    <?php esc_html_e( 'Excluded IPs:', 'vigilante' ); ?><?php $this->render_scope_badge( 'site' ); ?>
+                                    <p class="description"><?php esc_html_e( 'Each site keeps its own excluded IP addresses, on its Security Audit tab.', 'vigilante' ); ?></p>
+                                    <?php else : ?>
+                                    <label for="vigilante-f-activity-log-excluded-ips"><?php esc_html_e( 'Excluded IPs:', 'vigilante' ); ?></label><?php $this->render_scope_badge( 'site' ); ?><br>
+                                    <textarea id="vigilante-f-activity-log-excluded-ips" name="activity_log[excluded_ips]" <?php disabled( $this->network_field_locked( 'activity_log[excluded_ips]' ) ); ?> rows="3" cols="25"><?php echo esc_textarea( implode( "\n", $options['excluded_ips'] ?? array() ) ); ?></textarea>
                                     <p class="description"><?php esc_html_e( 'One IP per line. Requests from these IPs will not be logged.', 'vigilante' ); ?></p>
+                                    <?php endif; ?>
                                 </div>
                             </div>
                         </td>
@@ -7671,14 +10194,7 @@ class Vigilante_Admin {
                 </table>
             </div>
 
-            <p class="submit vigilante-submit-buttons">
-                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
-                </button>
-                <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
-                </button>
-            </p>
+            <?php $this->render_form_buttons( 'activity_log' ); ?>
         </form>
 
         <?php
@@ -7698,7 +10214,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'Audit Alerts', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Get an email when the events above point to something worth your attention. Both alert types are off by default.', 'vigilante' ); ?></p>
 
                 <table class="form-table">
@@ -7706,7 +10222,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Immediate alerts', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="audit_alerts[immediate][enabled]" value="1" <?php checked( ! empty( $immediate['enabled'] ) ); ?>>
+                                <input type="checkbox" name="audit_alerts[immediate][enabled]" <?php disabled( $this->network_field_locked( 'audit_alerts[immediate][enabled]' ) ); ?> value="1" <?php checked( ! empty( $immediate['enabled'] ) ); ?>>
                                 <?php esc_html_e( 'Email me as soon as a serious event is logged', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'Sends one email per event type, then waits for the cooldown below before repeating, so a burst of the same event is a single notice.', 'vigilante' ); ?></p>
@@ -7715,7 +10231,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-audit-alerts-immediate-min-severity"><?php esc_html_e( 'Alert on severity', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-audit-alerts-immediate-min-severity" name="audit_alerts[immediate][min_severity]">
+                            <select id="vigilante-f-audit-alerts-immediate-min-severity" name="audit_alerts[immediate][min_severity]" <?php disabled( $this->network_field_locked( 'audit_alerts[immediate][min_severity]' ) ); ?>>
                                 <option value="critical" <?php selected( $alert_severity, 'critical' ); ?>><?php esc_html_e( 'Critical only (recommended)', 'vigilante' ); ?></option>
                                 <option value="warning" <?php selected( $alert_severity, 'warning' ); ?>><?php esc_html_e( 'Warning and Critical', 'vigilante' ); ?></option>
                             </select>
@@ -7726,7 +10242,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Threshold alerts', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="audit_alerts[threshold][enabled]" value="1" <?php checked( ! empty( $threshold['enabled'] ) ); ?>>
+                                <input type="checkbox" name="audit_alerts[threshold][enabled]" <?php disabled( $this->network_field_locked( 'audit_alerts[threshold][enabled]' ) ); ?> value="1" <?php checked( ! empty( $threshold['enabled'] ) ); ?>>
                                 <?php esc_html_e( 'Email me when a category spikes within a time window', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'Catches an attack in progress, e.g. hundreds of firewall blocks or login failures in an hour.', 'vigilante' ); ?></p>
@@ -7735,7 +10251,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-audit-alerts-threshold-window"><?php esc_html_e( 'Time window', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-audit-alerts-threshold-window" name="audit_alerts[threshold][window]">
+                            <select id="vigilante-f-audit-alerts-threshold-window" name="audit_alerts[threshold][window]" <?php disabled( $this->network_field_locked( 'audit_alerts[threshold][window]' ) ); ?>>
                                 <option value="30m" <?php selected( $alert_window, '30m' ); ?>><?php esc_html_e( '30 minutes', 'vigilante' ); ?></option>
                                 <option value="1h" <?php selected( $alert_window, '1h' ); ?>><?php esc_html_e( '1 hour', 'vigilante' ); ?></option>
                                 <option value="6h" <?php selected( $alert_window, '6h' ); ?>><?php esc_html_e( '6 hours', 'vigilante' ); ?></option>
@@ -7754,7 +10270,7 @@ class Vigilante_Admin {
                                     ?>
                                     <label style="display:flex;align-items:center;gap:8px;justify-content:space-between;">
                                         <span><?php echo esc_html( $cat_label ); ?></span>
-                                        <input type="number" name="audit_alerts[threshold][categories][<?php echo esc_attr( $cat_slug ); ?>]" value="<?php echo esc_attr( $cat_value ); ?>" min="0" max="100000" step="1" class="small-text">
+                                        <input type="number" name="audit_alerts[threshold][categories][<?php echo esc_attr( $cat_slug ); ?>]" <?php disabled( $this->network_field_locked( 'audit_alerts' ) ); ?> value="<?php echo esc_attr( $cat_value ); ?>" min="0" max="100000" step="1" class="small-text">
                                     </label>
                                 <?php endforeach; ?>
                             </fieldset>
@@ -7764,7 +10280,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><?php esc_html_e( "Don't repeat alerts", 'vigilante' ); ?></th>
                         <td>
-                            <input type="number" id="vigilante-f-audit-alerts-cooldown-minutes" name="audit_alerts[cooldown_minutes]" value="<?php echo esc_attr( isset( $alerts['cooldown_minutes'] ) ? (int) $alerts['cooldown_minutes'] : 60 ); ?>" min="0" max="1440" class="small-text">
+                            <input type="number" id="vigilante-f-audit-alerts-cooldown-minutes" name="audit_alerts[cooldown_minutes]" <?php disabled( $this->network_field_locked( 'audit_alerts[cooldown_minutes]' ) ); ?> value="<?php echo esc_attr( isset( $alerts['cooldown_minutes'] ) ? (int) $alerts['cooldown_minutes'] : 60 ); ?>" min="0" max="1440" class="small-text">
                             <label for="vigilante-f-audit-alerts-cooldown-minutes"><?php esc_html_e( 'minutes', 'vigilante' ); ?></label>
                             <p class="description"><?php esc_html_e( 'After an alert, Vigilant waits this long before sending another about the same thing: the same event type for immediate alerts, or the same category for threshold alerts. This prevents a flood during a sustained attack. Applies to both alert types above.', 'vigilante' ); ?></p>
                         </td>
@@ -7794,17 +10310,21 @@ class Vigilante_Admin {
                 </table>
             </div>
 
-            <p class="submit vigilante-submit-buttons">
-                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
-                </button>
-                <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
-                </button>
-            </p>
+            <?php $this->render_form_buttons( 'audit_alerts' ); ?>
         </form>
 
         <?php
+        // G16: in the network admin only the settings; each site has its log.
+        if ( 'network' === $this->screen_context() ) {
+            ?>
+            <div id="vigilante-section-audit-recent" class="vigilante-settings-section">
+                <h2><?php esc_html_e( 'Recent Activity', 'vigilante' ); ?></h2>
+                <p class="description"><?php esc_html_e( 'Each site keeps its own log, on its Security Audit tab.', 'vigilante' ); ?></p>
+            </div>
+            <?php
+            return;
+        }
+
         $logs = $this->activity_log->get_logs( array( 'per_page' => 20 ) );
         $total_logs = $this->activity_log->get_logs_count();
         /* translators: %s: number of entries in the activity log. */
@@ -7984,7 +10504,9 @@ class Vigilante_Admin {
 
             <p>
                 <button type="button" class="button vigilante-export-logs"><?php esc_html_e( 'Export Audit Log', 'vigilante' ); ?></button>
+                <?php if ( ! $this->main_log_locked() ) : ?>
                 <button type="button" class="button vigilante-clear-logs" style="color: #a00;"><?php esc_html_e( 'Clear All Logs', 'vigilante' ); ?></button>
+                <?php endif; ?>
             </p>
         </div>
         <?php
@@ -8087,6 +10609,17 @@ class Vigilante_Admin {
             case 'none':
                 return __( 'Vigilant has not checked its own files yet', 'vigilante' );
         }
+        // On a migrated network the check is one for the whole installation,
+        // made by the main site (R1, R5 and S6 of the 3.1.0 sketches).
+        if ( 'normal' !== $this->screen_context() ) {
+            return sprintf(
+                /* translators: 1: number of files verified, 2: number of references available, out of three */
+                __( 'Verified for the whole installation: %1$d files, %2$d of 3 references', 'vigilante' ),
+                $files,
+                count( array_filter( $anchors ) )
+            );
+        }
+
         return sprintf(
             /* translators: 1: number of files verified, 2: number of references available, out of three */
             __( 'Verified: %1$d files, %2$d of 3 references', 'vigilante' ),
@@ -8493,10 +11026,14 @@ class Vigilante_Admin {
         // canary for a change to wp-config.php or the root .htaccess, so a
         // main-site admin without network rights cannot turn it off. Since
         // 2.11.8; see Vigilante_Settings::get_main_site_file_settings().
-        $vg_main_locked = $this->main_site_files_locked();
-        $last_scan = get_option( 'vigilante_last_integrity_scan' );
-        $last_results = get_option( 'vigilante_last_integrity_results' );
-        $ignored_files = get_option( 'vigilante_ignored_files', array() );
+        $vg_main_locked = $this->legacy_shared_lock() && Vigilante_Settings::owns_shared_files();
+        $last_scan = Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_scan' );
+        // On a network that works as one, a site administrator sees the
+        // findings in the site's own uploads; the rest is the network's (#78).
+        // The line that counts them comes with the screens of 3.1.0 (S5).
+        $vg_view       = Vigilante_File_Integrity::results_for_viewer( Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_results' ) );
+        $last_results  = $vg_view['results'];
+        $ignored_files = array_values( array_filter( (array) Vigilante_File_Integrity::stored_get( 'vigilante_ignored_files', array() ), array( 'Vigilante_File_Integrity', 'can_act_on_path' ) ) );
         // A scan that started and was stopped before saving (since 3.0.8).
         $vg_unfinished = Vigilante_File_Integrity::unfinished_scan();
 
@@ -8560,7 +11097,7 @@ class Vigilante_Admin {
                 <h2>
                     <?php esc_html_e( 'File Integrity Monitoring', 'vigilante' ); ?>
                     <span class="vigilante-method-badge php"><?php esc_html_e( 'PHP', 'vigilante' ); ?></span>
-                </h2>
+                <?php $this->render_scope_badge( 'network' ); ?></h2>
                 <p><?php esc_html_e( 'Compares WordPress, and the plugins and themes that come from WordPress.org, with the official copy of each file, looks for code where there should be none (uploads and the site root) and watches wp-config.php and .htaccess for changes.', 'vigilante' ); ?></p>
                 <p class="description"><?php esc_html_e( 'What it cannot compare: plugins and themes that are not on WordPress.org, must-use plugins, drop-ins (advanced-cache.php, object-cache.php and the like) and the other folders of wp-content have no official copy. They are searched for hidden code, which finds malware that disguises itself and misses most code written in the open. The results name what could not be compared.', 'vigilante' ); ?></p>
 
@@ -8569,7 +11106,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Automatic Scans', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="file_integrity[auto_scan]" value="1" <?php checked( ! empty( $options['auto_scan'] ) ); ?>>
+                                <input type="checkbox" name="file_integrity[auto_scan]" <?php disabled( $this->network_field_locked( 'file_integrity[auto_scan]' ) ); ?> value="1" <?php checked( ! empty( $options['auto_scan'] ) ); ?>>
                                 <?php esc_html_e( 'Enable scheduled file integrity scans', 'vigilante' ); ?>
                             </label>
                         </td>
@@ -8577,7 +11114,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-file-integrity-scan-frequency"><?php esc_html_e( 'Scan Frequency', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-file-integrity-scan-frequency" name="file_integrity[scan_frequency]">
+                            <select id="vigilante-f-file-integrity-scan-frequency" name="file_integrity[scan_frequency]" <?php disabled( $this->network_field_locked( 'file_integrity[scan_frequency]' ) ); ?>>
                                 <option value="daily" <?php selected( $options['scan_frequency'] ?? 'daily', 'daily' ); ?>><?php esc_html_e( 'Daily', 'vigilante' ); ?></option>
                                 <option value="weekly" <?php selected( $options['scan_frequency'] ?? 'daily', 'weekly' ); ?>><?php esc_html_e( 'Weekly', 'vigilante' ); ?></option>
                             </select>
@@ -8586,7 +11123,7 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-file-integrity-notify-level"><?php esc_html_e( 'Email Notifications', 'vigilante' ); ?></label></th>
                         <td>
-                            <select id="vigilante-f-file-integrity-notify-level" name="file_integrity[notify_level]">
+                            <select id="vigilante-f-file-integrity-notify-level" name="file_integrity[notify_level]" <?php disabled( $this->network_field_locked( 'file_integrity[notify_level]' ) ); ?>>
                                 <option value="all" <?php selected( $notify_level, 'all' ); ?>><?php esc_html_e( 'Every finding, modified files included', 'vigilante' ); ?></option>
                                 <option value="suspicious_only" <?php selected( $notify_level, 'suspicious_only' ); ?>><?php esc_html_e( 'Serious findings only', 'vigilante' ); ?></option>
                                 <option value="disabled" <?php selected( $notify_level, 'disabled' ); ?>><?php esc_html_e( 'Disabled', 'vigilante' ); ?></option>
@@ -8598,7 +11135,7 @@ class Vigilante_Admin {
                         <th scope="row"><?php esc_html_e( 'Instant Alert', 'vigilante' ); ?></th>
                         <td>
                             <label>
-                                <input type="checkbox" name="file_integrity[instant_alert]" value="1" <?php checked( ! empty( $options['instant_alert'] ) ); ?>>
+                                <input type="checkbox" name="file_integrity[instant_alert]" <?php disabled( $this->network_field_locked( 'file_integrity[instant_alert]' ) ); ?> value="1" <?php checked( ! empty( $options['instant_alert'] ) ); ?>>
                                 <?php esc_html_e( 'Email every finding when a scan ends, modified files included, and email a closed plugin as soon as the daily check finds it', 'vigilante' ); ?>
                             </label>
                             <p class="description"><?php esc_html_e( 'This takes precedence over the choice above, Disabled included.', 'vigilante' ); ?></p>
@@ -8628,27 +11165,27 @@ class Vigilante_Admin {
                         <td>
                             <fieldset>
                                 <label>
-                                    <input type="checkbox" name="file_integrity[scan_core]" value="1" <?php checked( $options['scan_core'] ?? true ); ?>>
+                                    <input type="checkbox" name="file_integrity[scan_core]" <?php disabled( $this->network_field_locked( 'file_integrity[scan_core]' ) ); ?> value="1" <?php checked( $options['scan_core'] ?? true ); ?>>
                                     <?php esc_html_e( 'WordPress core (compared with WordPress.org) and the other files in the site root', 'vigilante' ); ?>
                                 </label>
                                 <br>
                                 <label>
-                                    <input type="checkbox" name="file_integrity[scan_plugins]" value="1" <?php checked( $options['scan_plugins'] ?? true ); ?>>
+                                    <input type="checkbox" name="file_integrity[scan_plugins]" <?php disabled( $this->network_field_locked( 'file_integrity[scan_plugins]' ) ); ?> value="1" <?php checked( $options['scan_plugins'] ?? true ); ?>>
                                     <?php esc_html_e( 'Plugins (compared with WordPress.org; the rest, and the other folders of wp-content, are only searched for hidden code)', 'vigilante' ); ?>
                                 </label>
                                 <br>
                                 <label>
-                                    <input type="checkbox" name="file_integrity[scan_themes]" value="1" <?php checked( $options['scan_themes'] ?? true ); ?>>
+                                    <input type="checkbox" name="file_integrity[scan_themes]" <?php disabled( $this->network_field_locked( 'file_integrity[scan_themes]' ) ); ?> value="1" <?php checked( $options['scan_themes'] ?? true ); ?>>
                                     <?php esc_html_e( 'Themes (compared with WordPress.org; the rest are only searched for hidden code)', 'vigilante' ); ?>
                                 </label>
                                 <br>
                                 <label>
-                                    <input type="checkbox" name="file_integrity[scan_uploads]" value="1" <?php checked( $options['scan_uploads'] ?? true ); ?>>
+                                    <input type="checkbox" name="file_integrity[scan_uploads]" <?php disabled( $this->network_field_locked( 'file_integrity[scan_uploads]' ) ); ?> value="1" <?php checked( $options['scan_uploads'] ?? true ); ?>>
                                     <?php esc_html_e( 'Uploads directory (PHP and other scripts, double extensions, .htaccess and PHP configuration files)', 'vigilante' ); ?>
                                 </label>
                                 <br>
                                 <label>
-                                    <input type="checkbox" name="file_integrity[scan_critical_config]" value="1" <?php disabled( $vg_main_locked ); ?> <?php checked( $options['scan_critical_config'] ?? true ); ?>>
+                                    <input type="checkbox" name="file_integrity[scan_critical_config]" <?php disabled( $this->network_field_locked( 'file_integrity[scan_critical_config]' ) ); ?> value="1" <?php disabled( $vg_main_locked ); ?> <?php checked( $options['scan_critical_config'] ?? true ); ?>>
                                     <?php esc_html_e( 'wp-config.php and .htaccess (any change since you last approved them)', 'vigilante' ); ?>
                                     <?php if ( $vg_main_locked ) : ?>
                                         <span class="description" style="display:block;margin-left:24px;"><?php echo esc_html( Vigilante_Settings::get_shared_files_notice() ); ?></span>
@@ -8656,7 +11193,7 @@ class Vigilante_Admin {
                                 </label>
                                 <br>
                                 <label>
-                                    <input type="checkbox" name="file_integrity[check_closed_plugins]" value="1" <?php checked( $options['check_closed_plugins'] ?? true ); ?>>
+                                    <input type="checkbox" name="file_integrity[check_closed_plugins]" <?php disabled( $this->network_field_locked( 'file_integrity[check_closed_plugins]' ) ); ?> value="1" <?php checked( $options['check_closed_plugins'] ?? true ); ?>>
                                     <?php esc_html_e( 'Closed plugins (daily check against the WordPress.org repository)', 'vigilante' ); ?>
                                 </label>
                             </fieldset>
@@ -8665,14 +11202,14 @@ class Vigilante_Admin {
                     <tr>
                         <th scope="row"><label for="vigilante-f-file-integrity-excluded-paths"><?php esc_html_e( 'Excluded Paths', 'vigilante' ); ?></label></th>
                         <td>
-                            <textarea id="vigilante-f-file-integrity-excluded-paths" name="file_integrity[excluded_paths]" rows="4" class="large-text code" placeholder="wp-content/backups"><?php echo esc_textarea( implode( "\n", $options['excluded_paths'] ?? array() ) ); ?></textarea>
+                            <textarea id="vigilante-f-file-integrity-excluded-paths" name="file_integrity[excluded_paths]" <?php disabled( $this->network_field_locked( 'file_integrity[excluded_paths]' ) ); ?> rows="4" class="large-text code" placeholder="wp-content/backups"><?php echo esc_textarea( implode( "\n", $options['excluded_paths'] ?? array() ) ); ?></textarea>
                             <p class="description"><?php esc_html_e( 'One path per line, relative to the WordPress root. A path such as wp-content/backups excludes exactly that folder and everything under it. A name on its own, such as backups, excludes any folder called exactly that, wherever it is. Nothing in an excluded folder is looked at, so keep the list short.', 'vigilante' ); ?></p>
                         </td>
                     </tr>
                     <tr>
                         <th scope="row"><label for="vigilante-f-file-integrity-excluded-extensions"><?php esc_html_e( 'Excluded Extensions', 'vigilante' ); ?></label></th>
                         <td>
-                            <textarea id="vigilante-f-file-integrity-excluded-extensions" name="file_integrity[excluded_extensions]" rows="3" class="large-text code" placeholder=".log&#10;.po&#10;.mo&#10;.pot"><?php echo esc_textarea( implode( "\n", $options['excluded_extensions'] ?? array() ) ); ?></textarea>
+                            <textarea id="vigilante-f-file-integrity-excluded-extensions" name="file_integrity[excluded_extensions]" <?php disabled( $this->network_field_locked( 'file_integrity[excluded_extensions]' ) ); ?> rows="3" class="large-text code" placeholder=".log&#10;.po&#10;.mo&#10;.pot"><?php echo esc_textarea( implode( "\n", $options['excluded_extensions'] ?? array() ) ); ?></textarea>
                             <p class="description">
                                 <?php esc_html_e( 'One extension per line (e.g. .log, .po, .mo). Files with these extensions will be skipped. Useful to avoid false positives from translation or log files.', 'vigilante' ); ?>
                                 <br>
@@ -8690,14 +11227,7 @@ class Vigilante_Admin {
                 </table>
             </div>
 
-            <p class="submit vigilante-submit-buttons">
-                <button type="submit" class="button button-primary vigilante-save-btn" data-original-text="<?php esc_attr_e( 'Save Settings', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Save Settings', 'vigilante' ); ?>
-                </button>
-                <button type="button" class="button vigilante-reset-section-btn" data-original-text="<?php esc_attr_e( 'Reset to Defaults', 'vigilante' ); ?>">
-                    <?php esc_html_e( 'Reset to Defaults', 'vigilante' ); ?>
-                </button>
-            </p>
+            <?php $this->render_form_buttons( 'file_integrity' ); ?>
         </form>
 
         <div id="vigilante-scan-results" class="vigilante-settings-section" style="display:none;"></div>
@@ -8740,6 +11270,12 @@ class Vigilante_Admin {
         // no longer go inert with it, so they are disabled here instead when
         // the module is off.
         $vg_has_results = ( $last_scan || $has_closed || $closed_last_check > 0 || $vg_unfinished );
+        // On a site of a migrated network the main site scans the whole
+        // installation; a site does not, and a site administrator sees what is
+        // in the site's own uploads and only counts the rest (S5 of the 3.1.0
+        // sketches, #78).
+        $vg_scans_here  = 'site' !== $this->screen_context() || ( Vigilante_Settings::owns_shared_files() && current_user_can( 'manage_network_options' ) );
+        $vg_hidden      = (int) $vg_view['hidden'];
         // Only the date: whether the scan was complete, and what it found, is
         // said inside, where a partial scan explains itself.
         if ( ! $vg_has_results ) {
@@ -8753,6 +11289,7 @@ class Vigilante_Admin {
         ?>
         <div id="vigilante-section-fi-last-scan" class="vigilante-settings-section" data-vigilante-summary="<?php echo esc_attr( $vg_scan_summary ); ?>" data-vigilante-last-scan="<?php echo esc_attr( $last_scan ? wp_date( $datetime_format, $last_scan ) : '' ); ?>">
             <h2><?php esc_html_e( 'Last Scan Results', 'vigilante' ); ?></h2>
+            <?php if ( $vg_scans_here ) : ?>
             <p class="vigilante-scan-actions">
                 <button type="button" class="button button-primary vigilante-run-scan" <?php disabled( (bool) $is_disabled ); ?>>
                     <?php esc_html_e( 'Run Scan Now', 'vigilante' ); ?>
@@ -8763,6 +11300,7 @@ class Vigilante_Admin {
                 </button>
                 <?php endif; ?>
             </p>
+            <?php endif; ?>
             <?php if ( ! $vg_has_results ) : ?>
             <p class="vigilante-scan-empty"><?php esc_html_e( 'No results yet: no scan has finished on this site.', 'vigilante' ); ?></p>
             <?php else : ?>
@@ -8786,7 +11324,39 @@ class Vigilante_Admin {
                 <p><strong><?php esc_html_e( 'Scans are scheduled, and none has finished since the date below.', 'vigilante' ); ?></strong> <?php esc_html_e( 'Either WordPress is not running its scheduled tasks, or the server stops the scan before it ends, and a scan that is stopped stores no result. What you see here is old. Run a scan now: if it finishes, the scheduled tasks are what is failing. If it does not, the site is too large for the time the server gives a request, and adding large folders that do not need checking to Excluded Paths leaves more time for the rest.', 'vigilante' ); ?></p>
             </div>
             <?php endif; ?>
-            <?php if ( $last_scan ) : ?>
+            <?php if ( $last_scan && ! $vg_scans_here ) : ?>
+            <p>
+                <?php
+                printf(
+                    /* translators: %s: date and time of the last scan */
+                    esc_html__( 'The main site scans the whole installation. Last scan: %s.', 'vigilante' ),
+                    esc_html( wp_date( $datetime_format, $last_scan ) )
+                );
+                ?>
+            </p>
+            <?php
+            $vg_own = 0;
+            foreach ( array( 'modified', 'missing', 'suspicious', 'extra', 'new' ) as $vg_bucket ) {
+                if ( is_array( $last_results ) && ! empty( $last_results[ $vg_bucket ] ) && is_array( $last_results[ $vg_bucket ] ) ) {
+                    $vg_own += count( $last_results[ $vg_bucket ] );
+                }
+            }
+            if ( $vg_own > 0 && method_exists( 'Vigilante_File_Integrity', 'uploads_prefix' ) ) :
+                ?>
+            <p>
+                <strong>
+                <?php
+                printf(
+                    /* translators: 1: number of findings, 2: folder of the site's uploads */
+                    esc_html( _n( '%1$s finding in this site\'s files (%2$s)', '%1$s findings in this site\'s files (%2$s)', $vg_own, 'vigilante' ) ),
+                    esc_html( number_format_i18n( $vg_own ) ),
+                    esc_html( Vigilante_File_Integrity::uploads_prefix() )
+                );
+                ?>
+                </strong>
+            </p>
+            <?php endif; ?>
+            <?php elseif ( $last_scan ) : ?>
             <p>
                 <?php
                 // Build the "X files scanned" hint inline with the date so it doesn't
@@ -9344,13 +11914,24 @@ class Vigilante_Admin {
                     // travel in the tables below).
                     $vg_self_alarm = in_array( $this->self_integrity_summary( $options )['tone'], array( 'critical', 'off', 'warning' ), true );
                     ?>
-                    <?php if ( $last_results && ! $vg_self_alarm && empty( $critical_modified ) && empty( $regular_modified ) && empty( $last_results['suspicious'] ) && empty( $last_results['extra'] ) && ! $has_closed && ! $vg_scan_partial && empty( $vg_missing_core ) ) : ?>
+                    <?php if ( $last_results && ! $vg_self_alarm && 0 === $vg_hidden && empty( $critical_modified ) && empty( $regular_modified ) && empty( $last_results['suspicious'] ) && empty( $last_results['extra'] ) && ! $has_closed && ! $vg_scan_partial && empty( $vg_missing_core ) ) : ?>
                     <p class="vigilante-all-clear" style="color: #00a32a; font-weight: bold;">
                         <?php esc_html_e( 'Good job! Nothing to report in the files that were checked.', 'vigilante' ); ?>
                     </p>
                     <?php endif; ?>
                 <?php endif; ?>
             </div>
+            <?php if ( $vg_hidden > 0 ) : ?>
+            <p class="vigilante-fi-shared-count">
+                <?php
+                printf(
+                    /* translators: %s: number of findings */
+                    esc_html( _n( 'There is %s more finding in files the network shares (core, plugins, themes and the root). A network administrator reviews it.', 'There are %s more findings in files the network shares (core, plugins, themes and the root). A network administrator reviews them.', $vg_hidden, 'vigilante' ) ),
+                    esc_html( number_format_i18n( $vg_hidden ) )
+                );
+                ?>
+            </p>
+            <?php endif; ?>
             <?php endif; ?>
         </div>
 
@@ -9469,7 +12050,7 @@ class Vigilante_Admin {
      * @return string
      */
     private static function clear_ignored_confirm() {
-        $count = get_option( 'vigilante_ignored_files', array() );
+        $count = Vigilante_File_Integrity::stored_get( 'vigilante_ignored_files', array() );
         $count = is_array( $count ) ? count( $count ) : 0;
         return 1 === $count
             ? __( 'Stop ignoring the only file on the list? Its findings will appear in scan results again.', 'vigilante' )
@@ -9589,7 +12170,7 @@ class Vigilante_Admin {
         
         if ( 'login_security' === $section ) {
             // Read old state from DB
-            $db_options = get_option( Vigilante_Settings::OPTION_NAME, array() );
+            $db_options = Vigilante_Settings::get_stored( array() );
             $old_2fa_enabled = ! empty( $db_options['login_security']['two_factor']['enabled'] );
             $old_method = $db_options['login_security']['two_factor']['method'] ?? 'email';
             
@@ -9634,7 +12215,7 @@ class Vigilante_Admin {
         $defaults = $this->settings->get_default_options();
 
         // Read ONLY saved options from database (not merged with defaults)
-        $saved_options = get_option( Vigilante_Settings::OPTION_NAME, array() );
+        $saved_options = Vigilante_Settings::get_stored( array() );
 
         // What is stored before this request changes anything: the shared file
         // settings this user may not change are put back from here (2.11.6).
@@ -9650,7 +12231,9 @@ class Vigilante_Admin {
         if ( 'modules' === $section && isset( $locked['modules'], $data['modules'] ) && is_array( $locked['modules'] ) && is_array( $data['modules'] ) ) {
             foreach ( array_keys( $data['modules'] ) as $vg_module ) {
                 if ( in_array( sanitize_key( $vg_module ), $locked['modules'], true ) ) {
-                    wp_send_json_error( Vigilante_Settings::get_shared_files_notice() );
+                    // Login Security writes no file: it is locked for the
+                    // login screen of the subsites (L4, phase 5).
+                    wp_send_json_error( 'login_security' === sanitize_key( $vg_module ) ? self::login_module_lock_note() : Vigilante_Settings::get_shared_files_notice() );
                 }
             }
         }
@@ -9679,7 +12262,7 @@ class Vigilante_Admin {
                 $current_section = isset( $saved_options[ $section ] ) ? $saved_options[ $section ] : array();
                 
                 // Process the submitted data
-                $processed = $this->process_section_data( $data[ $section ], $section_defaults, $current_section );
+                $processed = $this->process_section_data( $data[ $section ], $section_defaults, $current_section, '', $section );
 
                 // The IP boxes are free text and, until 2.9.9, whatever was typed
                 // went straight into the option. An entry the matcher can never
@@ -9716,12 +12299,13 @@ class Vigilante_Admin {
         }
 
         // Clear cache before saving
-        wp_cache_delete( Vigilante_Settings::OPTION_NAME, 'options' );
+        Vigilante_Settings::flush_stored_cache();
         
         $saved_options = Vigilante_Settings::keep_locked_file_settings( $saved_options, $stored_options );
 
         // Save to database
-        update_option( Vigilante_Settings::OPTION_NAME, $saved_options );
+        $this->store_from_screen( $saved_options );
+        $store_report = Vigilante_Settings::last_store_report();
         
         // Clear the settings cache
         $this->settings->clear_cache();
@@ -9735,8 +12319,20 @@ class Vigilante_Admin {
             $notification_result = $this->send_2fa_enable_notifications();
         }
 
-        // Send login URL notifications after settings are saved
+        // Send login URL notifications after settings are saved, and only
+        // when the address that was stored is a new one: a request can carry a
+        // new value that the save then kept as it was (a locked field, L4 of
+        // the 3.1.0 sketches, or one store() refused), and the users would be
+        // told of a change that did not happen.
         $login_url_result = null;
+        if ( $send_login_url_notification ) {
+            $vg_saved_login = $this->settings->get_section( 'login_security' );
+            $vg_saved_slug  = ( isset( $vg_saved_login['custom_login_url'] ) && is_string( $vg_saved_login['custom_login_url'] ) ) ? sanitize_title( $vg_saved_login['custom_login_url'] ) : '';
+
+            if ( $vg_saved_slug === sanitize_title( (string) $old_login_url ) ) {
+                $send_login_url_notification = false;
+            }
+        }
         if ( $send_login_url_notification ) {
             $login_url_result = $this->send_login_url_notifications();
         }
@@ -9824,6 +12420,16 @@ class Vigilante_Admin {
         $ua_notice = $this->ua_blacklist_notice( $ua_rejected, $ua_warned );
         if ( '' !== $ua_notice ) {
             $file_notices['not_written'] = isset( $file_notices['not_written'] ) ? $file_notices['not_written'] . '<br>' . $ua_notice : $ua_notice;
+        }
+
+        // On a migrated network, the network settings a site administrator
+        // sent were not stored (Vigilante_Settings::store()). Said in the notice
+        // that stays, apart from the message that says what was saved; the
+        // paths go to the script (3.1.0).
+        if ( ! empty( $store_report['refused'] ) ) {
+            $refused_notice              = esc_html( Vigilante_Settings::get_network_refused_notice() );
+            $file_notices['not_written'] = isset( $file_notices['not_written'] ) ? $file_notices['not_written'] . '<br>' . $refused_notice : $refused_notice;
+            $file_notices['network_refused'] = array_values( $store_report['refused'] );
         }
 
         // The box shows what is stored, not what was typed: the page does not
@@ -10188,9 +12794,10 @@ class Vigilante_Admin {
      * @param array  $defaults       Default values for this section.
      * @param array  $current        Current saved values.
      * @param string $section_name   Section name for special handling.
+     * @param string $field_base     Form name of this level (firewall, firewall[rate_limiting]), since 3.1.0.
      * @return array Processed data.
      */
-    private function process_section_data( $submitted_data, $defaults, $current, $section_name = '' ) {
+    private function process_section_data( $submitted_data, $defaults, $current, $section_name = '', $field_base = '' ) {
         // Start with defaults, then merge current saved values. Lists are put
         // back whole afterwards: array_replace_recursive() merges them index by
         // index, so a saved list shorter than the default kept the default's
@@ -10237,7 +12844,7 @@ class Vigilante_Admin {
                 // Nested array (like rate_limiting)
                 $nested_defaults = isset( $defaults[ $key ] ) && is_array( $defaults[ $key ] ) ? $defaults[ $key ] : array();
                 $nested_current = isset( $result[ $key ] ) && is_array( $result[ $key ] ) ? $result[ $key ] : array();
-                $result[ $key ] = $this->process_section_data( $value, $nested_defaults, $nested_current, $key );
+                $result[ $key ] = $this->process_section_data( $value, $nested_defaults, $nested_current, $key, '' === $field_base ? '' : $field_base . '[' . $key . ']' );
             } else {
                 // Determine type from default value
                 $default_value = isset( $defaults[ $key ] ) ? $defaults[ $key ] : null;
@@ -10299,11 +12906,26 @@ class Vigilante_Admin {
         // are real checkboxes and must keep the auto-unset behaviour.
         $preserve_top_level = array( 'enabled' );
 
+        // On a site of a migrated network every network setting is printed
+        // disabled, and a disabled box does not travel (serializeFormWithCheckboxes()).
+        // Reading that silence as "unticked" turned every network box that is on
+        // into false, and store() then refused them as an attempt to change the
+        // network: every save of a site said "Some of these settings were not
+        // saved" although nobody touched them (3.1.0, seen in the browser before
+        // the release). A box this screen prints disabled is left as it was.
+        // Elsewhere network_field_locked() is false, so nothing changes there.
+        $locked_here = function ( $name ) use ( $field_base ) {
+            return '' !== $field_base && $this->network_field_locked( $field_base . $name );
+        };
+
         foreach ( $defaults as $key => $default_value ) {
             if ( '' === $section_name && in_array( $key, $preserve_top_level, true ) ) {
                 continue;
             }
             if ( is_bool( $default_value ) && ! array_key_exists( $key, $submitted_data ) ) {
+                if ( $locked_here( '[' . $key . ']' ) ) {
+                    continue;
+                }
                 $result[ $key ] = false;
             } elseif ( is_array( $default_value ) && ! isset( $submitted_data[ $key ] ) ) {
                 // Check if this is a flat value list (like excluded_users, enforced_roles, ip_whitelist)
@@ -10346,7 +12968,7 @@ class Vigilante_Admin {
                             $nested_submitted = isset( $submitted_data[ $key ] ) && is_array( $submitted_data[ $key ] ) 
                                 ? $submitted_data[ $key ] 
                                 : array();
-                            if ( ! array_key_exists( $nested_key, $nested_submitted ) ) {
+                            if ( ! array_key_exists( $nested_key, $nested_submitted ) && ! $locked_here( '[' . $key . '][' . $nested_key . ']' ) ) {
                                 $result[ $key ][ $nested_key ] = false;
                             }
                         }
@@ -10453,6 +13075,12 @@ class Vigilante_Admin {
      * @param string $name Field name without the trailing [].
      */
     private function list_sentinel( $name ) {
+        // Read-only, it is not sent either, like the boxes of its group (3.1.0).
+        if ( $this->network_field_locked( $name ) ) {
+            printf( '<input type="hidden" name="%s[]" value="" disabled>', esc_attr( $name ) );
+            return;
+        }
+
         printf( '<input type="hidden" name="%s[]" value="">', esc_attr( $name ) );
     }
 
@@ -10467,6 +13095,16 @@ class Vigilante_Admin {
         }
 
         $options = $this->settings->get_all_options();
+
+        // On a migrated network the network admin exports the network
+        // settings, and a site its own ones (3.4 of the 3.1.0 plan).
+        $context = $this->screen_context();
+        if ( 'network' === $context ) {
+            $options = Vigilante_Settings::with_site_keys_of( $options, array() );
+        } elseif ( 'site' === $context ) {
+            $options = Vigilante_Settings::with_site_keys_of( array(), $options );
+        }
+
         $filename = 'vigilante-settings-' . gmdate( 'Y-m-d-His' ) . '.json';
 
         wp_send_json_success( array(
@@ -10512,6 +13150,24 @@ class Vigilante_Admin {
         // Sanitize imported data recursively
         $imported = $this->sanitize_imported_settings( $imported );
 
+        // In the network admin, what each site keeps for itself is not
+        // imported, and the answer says which of those the file carried (R4).
+        $ignored_site_keys = array();
+        if ( 'network' === $this->screen_context() ) {
+            foreach ( Vigilante_Settings::get_site_keys() as $vg_section => $vg_keys ) {
+                foreach ( $vg_keys as $vg_key ) {
+                    $vg_parts = explode( '.', $vg_key );
+                    $vg_value = $imported[ $vg_section ] ?? null;
+                    foreach ( $vg_parts as $vg_part ) {
+                        $vg_value = is_array( $vg_value ) && array_key_exists( $vg_part, $vg_value ) ? $vg_value[ $vg_part ] : null;
+                    }
+                    if ( null !== $vg_value && array() !== $vg_value && '' !== $vg_value ) {
+                        $ignored_site_keys[] = $vg_section . '.' . $vg_key;
+                    }
+                }
+            }
+        }
+
         // Validate structure: only sections and keys of the schema survive, and
         // every value takes the type of its default. Until 2.11.0 this was an
         // array_replace_recursive() of the file over the defaults, so any key in
@@ -10530,8 +13186,8 @@ class Vigilante_Admin {
         }
 
         // Save
-        $merged = Vigilante_Settings::keep_locked_file_settings( $merged, get_option( Vigilante_Settings::OPTION_NAME, array() ) );
-        update_option( Vigilante_Settings::OPTION_NAME, $merged );
+        $merged = Vigilante_Settings::keep_locked_file_settings( $merged, Vigilante_Settings::get_stored( array() ) );
+        $this->store_from_screen( $merged );
         $this->settings->clear_cache();
 
         // Re-evaluate the active preset marker. The imported config may match
@@ -10559,7 +13215,18 @@ class Vigilante_Admin {
         // or the site out; say which and why, or the file looks imported whole.
         $dropped = $this->import_dropped_lines_notice( $imported, $validated );
 
-        wp_send_json_success( __( 'Settings imported successfully.', 'vigilante' ) . $this->locked_file_settings_message() . $dropped );
+        $ignored = '';
+        if ( $ignored_site_keys ) {
+            $ignored = ' ' . esc_html(
+                sprintf(
+                    /* translators: %s: list of setting names */
+                    __( 'These per-site settings in the file were ignored: %s.', 'vigilante' ),
+                    implode( _x( ', ', 'list separator', 'vigilante' ), array_values( array_unique( array_map( array( $this, 'setting_label' ), $ignored_site_keys ) ) ) )
+                )
+            );
+        }
+
+        wp_send_json_success( __( 'Settings imported successfully.', 'vigilante' ) . $this->locked_file_settings_message() . $dropped . $ignored );
     }
 
     /**
@@ -10729,10 +13396,10 @@ class Vigilante_Admin {
         
         // Handle reset to defaults
         if ( 'reset' === $preset ) {
-            $stored_options = get_option( Vigilante_Settings::OPTION_NAME, array() );
+            $stored_options = Vigilante_Settings::get_stored( array() );
             $defaults       = Vigilante_Settings::get_defaults_preserving_user_data( $stored_options );
             $defaults       = Vigilante_Settings::keep_locked_file_settings( $defaults, $stored_options );
-            update_option( Vigilante_Settings::OPTION_NAME, $defaults );
+            $this->store_from_screen( $defaults );
             $this->settings->clear_cache();
             
             // Clear active preset
@@ -10760,7 +13427,7 @@ class Vigilante_Admin {
         // had it. For example, applying Maximum will not flip HSTS off if the
         // user had it on — Maximum doesn't touch HSTS, so it's left alone.
         // Use "Reset to Defaults" if a clean slate is needed.
-        $current = get_option( Vigilante_Settings::OPTION_NAME, array() );
+        $current = Vigilante_Settings::get_stored( array() );
         if ( ! is_array( $current ) ) {
             $current = array();
         }
@@ -10769,9 +13436,9 @@ class Vigilante_Admin {
         $current = Vigilante_Settings::merge_preset( $this->settings->get_default_options(), $current );
 
         $merged = Vigilante_Settings::merge_preset( $current, $preset_options );
-        $merged = Vigilante_Settings::keep_locked_file_settings( $merged, get_option( Vigilante_Settings::OPTION_NAME, array() ) );
+        $merged = Vigilante_Settings::keep_locked_file_settings( $merged, Vigilante_Settings::get_stored( array() ) );
 
-        update_option( Vigilante_Settings::OPTION_NAME, $merged );
+        $this->store_from_screen( $merged );
         $this->settings->clear_cache();
 
         // Save active preset
@@ -10827,10 +13494,10 @@ class Vigilante_Admin {
         }
 
         $current_options[ $section ] = $new_values;
-        $current_options             = Vigilante_Settings::keep_locked_file_settings( $current_options, get_option( Vigilante_Settings::OPTION_NAME, array() ) );
+        $current_options             = Vigilante_Settings::keep_locked_file_settings( $current_options, Vigilante_Settings::get_stored( array() ) );
 
         // Save
-        update_option( Vigilante_Settings::OPTION_NAME, $current_options );
+        $this->store_from_screen( $current_options );
         $this->settings->clear_cache();
 
         // Apply file changes if needed
@@ -10853,6 +13520,12 @@ class Vigilante_Admin {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
+        // A network lockout covers every site (B146): lifting it is the
+        // network administrator's call, not one site's.
+        if ( $this->database->login_counter_is_shared() && ! current_user_can( 'manage_network_options' ) ) {
+            wp_send_json_error( self::network_blocks_note( true ) );
+        }
+
         $ip = isset( $_POST['ip'] ) ? sanitize_text_field( wp_unslash( $_POST['ip'] ) ) : '';
         
         if ( ! empty( $ip ) ) {
@@ -10870,7 +13543,7 @@ class Vigilante_Admin {
     public function ajax_clear_logs() {
         check_ajax_referer( 'vigilante_admin_nonce', 'nonce' );
 
-        if ( ! current_user_can( 'manage_options' ) ) {
+        if ( ! current_user_can( 'manage_options' ) || $this->main_log_locked() ) {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
@@ -10898,6 +13571,13 @@ class Vigilante_Admin {
         check_ajax_referer( 'vigilante_admin_nonce', 'nonce' );
 
         if ( ! current_user_can( 'manage_options' ) ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
+
+        // On a network that works as one, the scan is the whole installation's
+        // and runs from the main site (#78): a subsite neither starts it nor
+        // replaces the network's results with its own.
+        if ( Vigilante_Settings::network_tasks() && ( ! Vigilante_Settings::owns_shared_files() || ! current_user_can( 'manage_network_options' ) ) ) {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
@@ -10932,8 +13612,8 @@ class Vigilante_Admin {
         }
 
         // Save new results
-        update_option( 'vigilante_last_integrity_scan', time() );
-        update_option( 'vigilante_last_integrity_results', $results );
+        Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_scan', time() );
+        Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results );
 
         // On the main site the scan does compute the lines of wp-config.php and
         // .htaccess, for the network administrator. Somebody without network
@@ -10949,7 +13629,7 @@ class Vigilante_Admin {
         wp_send_json_success( array(
             'message'      => __( 'Scan completed.', 'vigilante' ),
             'results'      => $results,
-            'ignored_count' => count( get_option( 'vigilante_ignored_files', array() ) ),
+            'ignored_count' => count( Vigilante_File_Integrity::stored_get( 'vigilante_ignored_files', array() ) ),
         ) );
     }
 
@@ -10981,11 +13661,16 @@ class Vigilante_Admin {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
-        $results   = get_option( 'vigilante_last_integrity_results' );
-        $scanned_at = get_option( 'vigilante_last_integrity_scan' );
+        // The results of a network that works as one are the network's (#78).
+        if ( Vigilante_Settings::network_tasks() && ! current_user_can( 'manage_network_options' ) ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
 
-        delete_option( 'vigilante_last_integrity_results' );
-        delete_option( 'vigilante_last_integrity_scan' );
+        $results   = Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_results' );
+        $scanned_at = Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_scan' );
+
+        Vigilante_File_Integrity::stored_delete( 'vigilante_last_integrity_results' );
+        Vigilante_File_Integrity::stored_delete( 'vigilante_last_integrity_scan' );
 
         // Starting over also means being told again: the next scan emails
         // whatever it finds, as if nothing had been reported before.
@@ -11029,8 +13714,8 @@ class Vigilante_Admin {
 
             if ( $found ) {
                 $results = array_merge( $results, $kept );
-                update_option( 'vigilante_last_integrity_results', $results );
-                update_option( 'vigilante_last_integrity_scan', $scanned_at ? $scanned_at : time() );
+                Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results );
+                Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_scan', $scanned_at ? $scanned_at : time() );
             }
         }
 
@@ -11080,6 +13765,13 @@ class Vigilante_Admin {
             wp_send_json_error( __( 'No file specified.', 'vigilante' ) );
         }
 
+        // On a network that works as one, the ignore list is the network's:
+        // a site administrator ignores only what is in the site's own uploads
+        // (#78, PLAN 4.2).
+        if ( ! Vigilante_File_Integrity::can_act_on_path( $file ) ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
+
         // A change to a shared file is closed by approving it, and approving it
         // takes the network. Ignoring it would close the same warning without.
         // The Secrets API drop-in is one of them since 3.0.13: it lives in the
@@ -11104,7 +13796,7 @@ class Vigilante_Admin {
         }
 
         // Also remove the file from stored scan results so UI updates
-        $results = get_option( 'vigilante_last_integrity_results' );
+        $results = Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_results' );
         if ( $results ) {
             foreach ( array( 'modified', 'suspicious', 'extra' ) as $category ) {
                 if ( ! empty( $results[ $category ] ) ) {
@@ -11118,7 +13810,7 @@ class Vigilante_Admin {
                     );
                 }
             }
-            update_option( 'vigilante_last_integrity_results', $results );
+            Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results );
         }
 
         $this->log_ignore_list_change( 'ignored', array( $file ) );
@@ -11148,6 +13840,11 @@ class Vigilante_Admin {
 
         if ( empty( $file ) ) {
             wp_send_json_error( __( 'No file specified.', 'vigilante' ) );
+        }
+
+        // Same rule as ajax_ignore_file() (#78).
+        if ( ! Vigilante_File_Integrity::can_act_on_path( $file ) ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
         $file_integrity = new Vigilante_File_Integrity( $this->settings, $this->database );
@@ -11185,8 +13882,9 @@ class Vigilante_Admin {
         foreach ( $raw_files as $f ) {
             $clean = is_string( $f ) ? wp_strip_all_tags( $f ) : '';
             // Same rule as ajax_ignore_file(): the two shared files when the
-            // network locks them, and Vigilant's own files always.
-            if ( '' !== $clean && ! in_array( $clean, $shared, true ) && ! Vigilante_Self_Integrity::is_own_file_path( $clean ) ) {
+            // network locks them, Vigilant's own files always, and on a network
+            // that works as one, what is not in the site's own uploads (#78).
+            if ( '' !== $clean && ! in_array( $clean, $shared, true ) && ! Vigilante_Self_Integrity::is_own_file_path( $clean ) && Vigilante_File_Integrity::can_act_on_path( $clean ) ) {
                 $files[] = $clean;
             }
         }
@@ -11214,7 +13912,7 @@ class Vigilante_Admin {
         }
 
         // Also prune the stored scan results so the UI matches the new ignore list.
-        $results = get_option( 'vigilante_last_integrity_results' );
+        $results = Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_results' );
         if ( $results ) {
             $files_set = array_flip( $files );
             foreach ( array( 'modified', 'suspicious', 'extra' ) as $category ) {
@@ -11230,7 +13928,7 @@ class Vigilante_Admin {
                     );
                 }
             }
-            update_option( 'vigilante_last_integrity_results', $results );
+            Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results );
         }
 
         $this->log_ignore_list_change( 'ignored', $files );
@@ -11272,7 +13970,8 @@ class Vigilante_Admin {
         $files = array();
         foreach ( $raw_files as $f ) {
             $clean = is_string( $f ) ? wp_strip_all_tags( $f ) : '';
-            if ( '' !== $clean ) {
+            // Same rule as ajax_ignore_file() (#78): what the user may not act on is left out.
+            if ( '' !== $clean && Vigilante_File_Integrity::can_act_on_path( $clean ) ) {
                 $files[] = $clean;
             }
         }
@@ -11314,6 +14013,21 @@ class Vigilante_Admin {
 
         $file_integrity = new Vigilante_File_Integrity( $this->settings, $this->database );
         $vg_was = (array) $file_integrity->get_ignored_files();
+
+        // On a network that works as one, the list is the network's: a site
+        // administrator clears the entries of the site's own uploads, the ones
+        // the tab shows them, and nothing else (second blind round of 3.1.0,
+        // phase 5: it emptied the whole list).
+        if ( Vigilante_Settings::network_tasks() && ! current_user_can( 'manage_network_options' ) ) {
+            $vg_own = array_values( array_filter( $vg_was, array( 'Vigilante_File_Integrity', 'can_act_on_path' ) ) );
+            foreach ( $vg_own as $vg_path ) {
+                $file_integrity->unignore_file( $vg_path );
+            }
+            $this->log_ignore_list_change( 'cleared', $vg_own );
+
+            wp_send_json_success( __( 'Ignored files list cleared.', 'vigilante' ) );
+        }
+
         $file_integrity->clear_ignored_files();
         $this->log_ignore_list_change( 'cleared', $vg_was );
 
@@ -11329,6 +14043,12 @@ class Vigilante_Admin {
         check_ajax_referer( 'vigilante_admin_nonce', 'nonce' );
 
         if ( ! current_user_can( 'manage_options' ) ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
+
+        // On a network that works as one, the list of closed plugins is the
+        // network's, like the plugins themselves (#78).
+        if ( Vigilante_Settings::network_tasks() && ! current_user_can( 'manage_network_options' ) ) {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
@@ -11356,6 +14076,12 @@ class Vigilante_Admin {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
+        // On a network that works as one, the list of closed plugins is the
+        // network's, like the plugins themselves (#78).
+        if ( Vigilante_Settings::network_tasks() && ! current_user_can( 'manage_network_options' ) ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
+
         $slug = isset( $_POST['slug'] ) ? sanitize_key( wp_unslash( $_POST['slug'] ) ) : '';
         if ( '' === $slug ) {
             wp_send_json_error( __( 'No slug specified.', 'vigilante' ) );
@@ -11377,6 +14103,12 @@ class Vigilante_Admin {
         check_ajax_referer( 'vigilante_admin_nonce', 'nonce' );
 
         if ( ! current_user_can( 'manage_options' ) ) {
+            wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
+        }
+
+        // On a network that works as one, the list of closed plugins is the
+        // network's, like the plugins themselves (#78).
+        if ( Vigilante_Settings::network_tasks() && ! current_user_can( 'manage_network_options' ) ) {
             wp_send_json_error( __( 'Permission denied.', 'vigilante' ) );
         }
 
@@ -11586,34 +14318,7 @@ class Vigilante_Admin {
             }
 
             // Apply WordPress options for comments/pingbacks
-            $hardening_options = $all_options['wp_hardening'] ?? array();
-
-            if ( $hardening_enabled ) {
-                // Pingbacks
-                if ( ! empty( $hardening_options['disable_pingbacks'] ) ) {
-                    update_option( 'default_pingback_flag', 0 );
-                } else {
-                    // Restore default: pingbacks enabled
-                    update_option( 'default_pingback_flag', 1 );
-                }
-
-                // Trackbacks and ping status
-                // Only close if either pingbacks OR trackbacks are disabled
-                if ( ! empty( $hardening_options['disable_pingbacks'] ) || ! empty( $hardening_options['disable_trackbacks'] ) ) {
-                    update_option( 'default_ping_status', 'closed' );
-                } else {
-                    // Restore default: pings open
-                    update_option( 'default_ping_status', 'open' );
-                }
-
-                // Comment moderation
-                if ( ! empty( $hardening_options['require_comment_moderation'] ) ) {
-                    update_option( 'comment_moderation', 1 );
-                } else {
-                    // Restore default: no moderation required
-                    update_option( 'comment_moderation', 0 );
-                }
-            }
+            $this->apply_discussion_options( $all_options, $hardening_enabled );
         }
 
         // Trim activity log entries immediately when limits change
@@ -11658,6 +14363,63 @@ class Vigilante_Admin {
                 array( 'section' => $section ),
                 'info'
             );
+        }
+    }
+
+    /**
+     * The WordPress discussion options that WP Hardening sets when it is saved
+     *
+     * On a single site, and on a network not migrated yet, from what the
+     * screen saved, as always. On a migrated network these are network
+     * settings: what a site screen sent may have just been refused by store(),
+     * so they come from what this site reads now, and the other sites get
+     * Require Moderation from Vigilante_Comment_Security as they load
+     * (pingbacks and trackbacks were already closed there at runtime). Until
+     * the first blind round of 3.1.0 a save in the network admin reached only
+     * the main site, and an import or a preset on a subsite wrote the values
+     * store() had just refused.
+     *
+     * @since 3.1.0
+     *
+     * @param array $all_options       What the screen saved.
+     * @param bool  $hardening_enabled Whether WP Hardening is on in it.
+     */
+    private function apply_discussion_options( $all_options, $hardening_enabled ) {
+        if ( is_multisite() && Vigilante_Settings::network_config_active() ) {
+            Vigilante_Settings::flush_stored_cache();
+            $all_options       = ( new Vigilante_Settings() )->get_all_options();
+            $hardening_enabled = ! empty( $all_options['modules']['wp_hardening'] );
+        }
+
+        if ( ! $hardening_enabled ) {
+            return;
+        }
+
+        $hardening_options = $all_options['wp_hardening'] ?? array();
+
+        // Pingbacks
+        if ( ! empty( $hardening_options['disable_pingbacks'] ) ) {
+            update_option( 'default_pingback_flag', 0 );
+        } else {
+            // Restore default: pingbacks enabled
+            update_option( 'default_pingback_flag', 1 );
+        }
+
+        // Trackbacks and ping status
+        // Only close if either pingbacks OR trackbacks are disabled
+        if ( ! empty( $hardening_options['disable_pingbacks'] ) || ! empty( $hardening_options['disable_trackbacks'] ) ) {
+            update_option( 'default_ping_status', 'closed' );
+        } else {
+            // Restore default: pings open
+            update_option( 'default_ping_status', 'open' );
+        }
+
+        // Comment moderation
+        if ( ! empty( $hardening_options['require_comment_moderation'] ) ) {
+            update_option( 'comment_moderation', 1 );
+        } else {
+            // Restore default: no moderation required
+            update_option( 'comment_moderation', 0 );
         }
     }
 
@@ -11709,34 +14471,7 @@ class Vigilante_Admin {
         }
 
         // Apply WordPress options for comments/pingbacks
-        $hardening_options = $all_options['wp_hardening'] ?? array();
-
-        if ( $hardening_enabled ) {
-            // Pingbacks
-            if ( ! empty( $hardening_options['disable_pingbacks'] ) ) {
-                update_option( 'default_pingback_flag', 0 );
-            } else {
-                // Restore default: pingbacks enabled
-                update_option( 'default_pingback_flag', 1 );
-            }
-
-            // Trackbacks and ping status
-            // Only close if either pingbacks OR trackbacks are disabled
-            if ( ! empty( $hardening_options['disable_pingbacks'] ) || ! empty( $hardening_options['disable_trackbacks'] ) ) {
-                update_option( 'default_ping_status', 'closed' );
-            } else {
-                // Restore default: pings open
-                update_option( 'default_ping_status', 'open' );
-            }
-
-            // Comment moderation
-            if ( ! empty( $hardening_options['require_comment_moderation'] ) ) {
-                update_option( 'comment_moderation', 1 );
-            } else {
-                // Restore default: no moderation required
-                update_option( 'comment_moderation', 0 );
-            }
-        }
+        $this->apply_discussion_options( $all_options, $hardening_enabled );
 
         // Log the change
         if ( $this->activity_log ) {

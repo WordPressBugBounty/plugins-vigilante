@@ -78,6 +78,13 @@ class Vigilante_Deactivator {
 
             // Send deactivation email
             self::send_deactivation_email();
+        } elseif ( $network_wide && is_multisite() && ! Vigilante_Settings::owns_shared_files() && ! wp_next_scheduled( 'vigilante_daily_maintenance' ) ) {
+            // A copy that keeps running here on its own had its daily
+            // maintenance taken by the network, which ran it from the main
+            // site (3.1.0), and from now on runs its own tasks again: it gets
+            // it back now, not on its next request (K5 of the subsite
+            // deactivation matrix, phase 5).
+            wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', 'vigilante_daily_maintenance' );
         }
 
         // Clear transients
@@ -195,6 +202,8 @@ class Vigilante_Deactivator {
         wp_unschedule_hook( 'vigilante_fi_postupdate_verify' );
         // The copy of the 404 page of the hidden login (since 3.0.9).
         wp_unschedule_hook( 'vigilante_capture_not_found' );
+        // The pass of the main site over the other sites of a network (3.1.0).
+        wp_unschedule_hook( 'vigilante_network_tasks' );
     }
 
     /**

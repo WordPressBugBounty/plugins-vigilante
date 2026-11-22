@@ -567,13 +567,21 @@ class Vigilante_Login_Security {
             return;
         }
         
-        // Check for specific allowed actions that need wp-login.php
-        // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-        $action = isset( $_GET['action'] ) ? sanitize_key( $_GET['action'] ) : '';
+        /*
+         * The screens of wp-login.php that are not the login form. The action
+         * is compared as it arrives, because that is how wp-login.php compares
+         * it (:476 and :503 in 7.1.5), and it turns an action it does not know
+         * into the login screen. Until 3.1.0 it was cleaned with sanitize_key()
+         * first, so ?action=LOGOUT or ?action=log%20out passed as logout and
+         * wp-login.php painted the login form where the hidden login promises a
+         * 404 (without the hidden address: the form points to wp-login.php).
+         * Albert Calzada found the same in his Network Sync, 20 Nov 2026. The
+         * closed subsites compare it the same way (asks_for_login_form()).
+         */
         $allowed_actions = array( 'postpass', 'logout', 'rp', 'resetpass', 'confirmaction', 'lostpassword', 'retrievepassword' );
 
-
-        if ( in_array( $action, $allowed_actions, true ) ) {
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Compared as sent with the names above, as wp-login.php compares it; nothing is processed.
+        if ( isset( $_REQUEST['action'] ) && is_string( $_REQUEST['action'] ) && in_array( $_REQUEST['action'], $allowed_actions, true ) ) {
             return;
         }
 
@@ -739,6 +747,17 @@ class Vigilante_Login_Security {
      * @return string
      */
     public function filter_login_url( $login_url, $redirect = '', $force_reauth = false ) {
+        // Not for a visitor with no session on wp-signup.php, which prints a
+        // log in link for anyone when the network lets people register: the
+        // same reason as filter_register_url(). Since 3.1.0 that address is
+        // the login of the whole network (third blind round of 3.1.0). Not
+        // wp-activate.php: it prints its login links (wp-activate.php:155-198
+        // in 7.1.5) only to whoever brings the activation key of the email,
+        // the person who has just signed up.
+        if ( ! is_user_logged_in() && $this->request_is_file( 'wp-signup.php' ) ) {
+            return $login_url;
+        }
+
         $login_url = home_url( $this->custom_login_slug . '/' );
         
         if ( ! empty( $redirect ) ) {
@@ -815,6 +834,24 @@ class Vigilante_Login_Security {
         }
 
         return add_query_arg( 'action', 'register', home_url( $this->custom_login_slug . '/' ) );
+    }
+
+    /**
+     * Whether this request is being served by the given file of WordPress
+     *
+     * @since 3.1.0
+     *
+     * @param string $name File name, such as wp-signup.php.
+     * @return bool
+     */
+    private function request_is_file( $name ) {
+        foreach ( array( 'SCRIPT_NAME', 'PHP_SELF', 'SCRIPT_FILENAME' ) as $key ) {
+            if ( ! empty( $_SERVER[ $key ] ) && basename( sanitize_text_field( wp_unslash( $_SERVER[ $key ] ) ) ) === $name ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1094,6 +1131,485 @@ class Vigilante_Login_Security {
             && ( time() - (int) $copy['taken'] ) <= WEEK_IN_SECONDS
             && (string) get_option( 'stylesheet' ) === $copy['theme']
             && (string) get_option( 'home' ) === $copy['home'];
+    }
+
+    // =========================================================================
+    // The closed login screen of the subsites (3.1.0)
+    // =========================================================================
+
+    /**
+     * Constant that keeps the login screen of the subsites open
+     *
+     * define( 'VIGILANTE_SUBSITE_LOGIN_OPEN', true ); in wp-config.php, for
+     * whoever cannot sign in to change anything else.
+     *
+     * @since 3.1.0
+     */
+    const SUBSITE_LOGIN_SWITCH = 'VIGILANTE_SUBSITE_LOGIN_OPEN';
+
+    /**
+     * The screens of wp-login.php that are not the login form
+     *
+     * The actions wp-login.php knows (its $default_actions,
+     * wp-login.php:487-500 in 7.1.5) except 'login' and
+     * 'entered_recovery_mode', which has no case of its own and renders the
+     * login form with a message (:1278 and :1445).
+     *
+     * @since 3.1.0
+     */
+    const OTHER_LOGIN_SCREENS = array( 'confirm_admin_email', 'postpass', 'logout', 'lostpassword', 'retrievepassword', 'resetpass', 'rp', 'register', 'checkemail', 'confirmaction' );
+
+    /**
+     * Whether Vigilant closes the login screen of a site of the network
+     *
+     * The login screen of a site that is not the main site, on a network, is
+     * closed when that site has the domain of the main site of its network,
+     * Vigilant is active on both, and the main site hides its own login screen
+     * with a custom login URL. On a closed site, a visitor who is not signed in
+     * gets the 404 page of the site on its wp-login.php and on its own custom
+     * login URL, if it has one; everyone signs in on the main site, and in a
+     * network of subdirectories that session is valid on every site of the
+     * main site's domain (SITECOOKIEPATH is the path of the network and
+     * COOKIE_DOMAIN is only defined for subdomains,
+     * wp-includes/ms-default-constants.php:65-67 and :84-90 in 7.1.5).
+     *
+     * A site with a domain of its own never closes, because the session of the
+     * main site does not reach it, and that rule also leaves out every subsite
+     * of a network of subdomains. The main site never closes. Nothing here
+     * waits for the network configuration to be migrated. The constant
+     * VIGILANTE_SUBSITE_LOGIN_OPEN, defined as true in wp-config.php, keeps
+     * every login screen open.
+     *
+     * Public signal for other plugins: Vigilante Network Sync asks it, site by
+     * site, before standing its own login guard aside. It needs no instance,
+     * reads no request data and changes nothing.
+     *
+     * @since 3.1.0
+     *
+     * @param int $site_id Site ID; 0, the default, is the current site.
+     * @return bool True when Vigilant closes the login screen of that site.
+     */
+    public static function subsite_login_closed( $site_id = 0 ) {
+        return '' === self::subsite_login_open_reason( $site_id );
+    }
+
+    /**
+     * Why the login screen of a site stays open, or an empty string when Vigilant closes it
+     *
+     * For the screens of Vigilant; other plugins ask subsite_login_closed().
+     * The first reason that applies, in this order: 'single' (not a network),
+     * 'switch' (VIGILANTE_SUBSITE_LOGIN_OPEN), 'subdomain', 'no_site',
+     * 'main_site', 'own_domain', 'inactive' (Vigilant is not active on that
+     * site), 'main_inactive' and 'no_main_login' (the main site does not hide
+     * its login screen).
+     *
+     * @since 3.1.0
+     *
+     * @param int $site_id Site ID; 0 is the current site.
+     * @return string
+     */
+    public static function subsite_login_open_reason( $site_id = 0 ) {
+        $reason = self::network_login_open_reason();
+        if ( '' !== $reason ) {
+            return $reason;
+        }
+
+        $site_id = (int) $site_id;
+        $site    = get_site( $site_id > 0 ? $site_id : get_current_blog_id() );
+        if ( ! $site instanceof WP_Site ) {
+            return 'no_site';
+        }
+
+        $main_id = (int) get_main_site_id( (int) $site->network_id );
+        if ( (int) $site->blog_id === $main_id ) {
+            return 'main_site';
+        }
+
+        $main = get_site( $main_id );
+        if ( ! $main instanceof WP_Site || strtolower( (string) $main->domain ) !== strtolower( (string) $site->domain ) ) {
+            return 'own_domain';
+        }
+
+        if ( ! self::vigilant_active_on( $site ) ) {
+            return 'inactive';
+        }
+
+        if ( ! self::vigilant_active_on( $main ) ) {
+            return 'main_inactive';
+        }
+
+        if ( '' === self::main_login_slug( $main_id ) ) {
+            return 'no_main_login';
+        }
+
+        return '';
+    }
+
+    /**
+     * What keeps every login screen of the network open, whatever the site
+     *
+     * 'single', 'switch', 'subdomain' or an empty string.
+     *
+     * @since 3.1.0
+     *
+     * @return string
+     */
+    public static function network_login_open_reason() {
+        if ( ! is_multisite() ) {
+            return 'single';
+        }
+
+        if ( defined( self::SUBSITE_LOGIN_SWITCH ) && constant( self::SUBSITE_LOGIN_SWITCH ) ) {
+            return 'switch';
+        }
+
+        if ( is_subdomain_install() ) {
+            return 'subdomain';
+        }
+
+        return '';
+    }
+
+    /**
+     * The address everyone signs in at when the subsites of a network are closed
+     *
+     * The custom login URL of the main site of that network, or an empty
+     * string when the main site does not hide its login screen.
+     *
+     * @since 3.1.0
+     *
+     * @param int $network_id Network ID; 0 is the current network.
+     * @return string
+     */
+    public static function main_login_address( $network_id = 0 ) {
+        $main_id = (int) get_main_site_id( $network_id > 0 ? (int) $network_id : null );
+        $slug    = $main_id > 0 ? self::main_login_slug( $main_id ) : '';
+
+        return '' === $slug ? '' : get_home_url( $main_id, $slug . '/' );
+    }
+
+    /**
+     * The custom login slug a main site uses, or an empty string
+     *
+     * Read from the configuration that governs that site, as the plugin reads
+     * it there: on a migrated network the network settings with the site's
+     * own keys (the slug is one of them), before the migration the site's own
+     * option. Login Security switched off hides nothing.
+     *
+     * @since 3.1.0
+     *
+     * @param int $main_id Site ID.
+     * @return string
+     */
+    private static function main_login_slug( $main_id ) {
+        $own = Vigilante_Settings::get_blog_raw( (int) $main_id, array() );
+        $own = is_array( $own ) ? $own : array();
+
+        $stored = Vigilante_Settings::network_config_active()
+            ? Vigilante_Settings::with_site_keys( Vigilante_Settings::get_network_raw(), $own )
+            : $own;
+
+        $settings = Vigilante_Settings::effective( $stored );
+
+        if ( empty( $settings['modules']['login_security'] ) ) {
+            return '';
+        }
+
+        $slug = isset( $settings['login_security']['custom_login_url'] ) && is_string( $settings['login_security']['custom_login_url'] )
+            ? sanitize_title( $settings['login_security']['custom_login_url'] )
+            : '';
+
+        return (string) $slug;
+    }
+
+    /**
+     * Whether Vigilant is active on a site, for its whole network or on that site
+     *
+     * @since 3.1.0
+     *
+     * @param WP_Site $site Site.
+     * @return bool
+     */
+    private static function vigilant_active_on( $site ) {
+        $basename = defined( 'VIGILANTE_PLUGIN_BASENAME' ) ? VIGILANTE_PLUGIN_BASENAME : 'vigilante/vigilante.php';
+        $sitewide = get_network_option( (int) $site->network_id, 'active_sitewide_plugins', array() );
+
+        if ( is_array( $sitewide ) && isset( $sitewide[ $basename ] ) ) {
+            return true;
+        }
+
+        return in_array( $basename, (array) get_blog_option( (int) $site->blog_id, 'active_plugins', array() ), true );
+    }
+
+    /**
+     * Hook the closing of the login screen of this site
+     *
+     * Registered on every site of a network, whatever its own Login Security
+     * toggle says: the closing is decided for the network, as two factor is,
+     * and an administrator of a subsite who switched the module off there
+     * would otherwise reopen the door to a session valid on the main site.
+     * Nothing is asked here: the hooks ask when they run, which on an ordinary
+     * request is never.
+     *
+     * @since 3.1.0
+     *
+     * @param bool $hidden_here Whether this site hides its own login screen,
+     *                          whose instance already keeps the copy of the
+     *                          404 page fresh.
+     */
+    public static function init_subsite_closure( $hidden_here ) {
+        if ( ! is_multisite() ) {
+            return;
+        }
+
+        add_action( 'login_init', array( __CLASS__, 'close_subsite_login' ), 0 );
+
+        // A closed site serves the copy of its 404 page as a site with a
+        // custom login URL does, so it keeps it fresh the same way, also with
+        // no URL of its own (the finding of Albert Calzada of 31 Oct 2026).
+        add_action( self::NOT_FOUND_EVENT, array( __CLASS__, 'capture_not_found_copy' ) );
+
+        if ( ! $hidden_here ) {
+            add_action( 'switch_theme', array( __CLASS__, 'schedule_closed_copy' ) );
+            add_action( 'upgrader_process_complete', array( __CLASS__, 'schedule_closed_copy' ) );
+            add_action( 'load-index.php', array( __CLASS__, 'maybe_schedule_closed_copy' ) );
+            add_action( 'load-toplevel_page_vigilante', array( __CLASS__, 'maybe_schedule_closed_copy' ) );
+        }
+    }
+
+    /**
+     * Ask for a new copy of the 404 page when this site is closed
+     *
+     * @since 3.1.0
+     */
+    public static function schedule_closed_copy() {
+        if ( self::subsite_login_closed() ) {
+            self::schedule_not_found_copy();
+        }
+    }
+
+    /**
+     * On the Dashboard or a page of Vigilant of a closed site, ask for a copy when it is due
+     *
+     * The same rule as maybe_schedule_not_found_copy(), asked only once that
+     * rule says a copy is due, so an administrator opening the Dashboard does
+     * not pay for reading the main site's settings every time.
+     *
+     * @since 3.1.0
+     */
+    public static function maybe_schedule_closed_copy() {
+        if ( wp_doing_ajax() || ! current_user_can( 'manage_options' ) || wp_next_scheduled( self::NOT_FOUND_EVENT ) ) {
+            return;
+        }
+        $state = get_option( self::NOT_FOUND_STATE );
+        $state = is_array( $state ) ? $state : array();
+        if ( ! empty( $state['attempt'] ) && ( time() - (int) $state['attempt'] ) < HOUR_IN_SECONDS ) {
+            return;
+        }
+        $fresh = ! empty( $state['taken'] ) && ( time() - (int) $state['taken'] ) <= DAY_IN_SECONDS
+            && isset( $state['theme'], $state['home'] )
+            && (string) get_option( 'stylesheet' ) === $state['theme']
+            && (string) get_option( 'home' ) === $state['home'];
+        if ( ! $fresh ) {
+            self::schedule_closed_copy();
+        }
+    }
+
+    /**
+     * Answer the login screen of a closed site with its 404 page (login_init, priority 0)
+     *
+     * Before the hidden login of the site (priority 1), so its own custom
+     * login URL, which reaches wp-login.php through wp_loaded_handler(), is
+     * closed too.
+     *
+     * @since 3.1.0
+     */
+    public static function close_subsite_login() {
+        if ( ! self::closes_this_request() || ! self::subsite_login_closed() ) {
+            return;
+        }
+
+        self::log_closed_login_attempt();
+        self::ask_copy_when_missing();
+        self::send_not_found();
+    }
+
+    /**
+     * Ask for the copy of the 404 page when this closed site has none it can serve
+     *
+     * The closing starts with nothing happening on the subsite (the main site
+     * gets a custom login URL, or Vigilant is updated), and until a copy is
+     * taken every blocked path of the site serves the plain page, which a
+     * real missing page of the same site does not: the two could be told
+     * apart (seen by Fernando on 19 Nov 2026, in the first review of 3.1.0 in
+     * a browser). The first closed request asks for one, no more than once an
+     * hour (the same rule as maybe_schedule_not_found_copy()), and the cron of
+     * the site takes it on its next run.
+     *
+     * @since 3.1.0
+     */
+    private static function ask_copy_when_missing() {
+        if ( self::not_found_copy_is_valid( get_option( self::NOT_FOUND_OPTION ) ) ) {
+            return;
+        }
+
+        $state = get_option( self::NOT_FOUND_STATE );
+        $state = is_array( $state ) ? $state : array();
+        if ( ! empty( $state['attempt'] ) && ( time() - (int) $state['attempt'] ) < HOUR_IN_SECONDS ) {
+            return;
+        }
+
+        self::schedule_not_found_copy();
+    }
+
+    /**
+     * Whether this request to wp-login.php asks for the login form, from somebody with no way in yet
+     *
+     * Let through, as the hidden login of the main site does or as the
+     * condition list of Vigilante Network Sync asks: a POST (remote managers
+     * sign in that way, and nothing is shown), a visitor who is signed in, the
+     * re-login box of an expired session in wp-admin (interim-login), a second
+     * factor verification already started, and every screen of wp-login.php
+     * that is not the login form. Every other method is closed, as the hidden
+     * login closes it: wp-login.php renders the form for a HEAD or a PUT too.
+     *
+     * Which screen it is gets decided the way wp-login.php decides it
+     * (wp-login.php:476-505 in 7.1.5), on the value as sent, never on a
+     * cleaned copy: sanitize_key() would read ?action=LostPassword as the
+     * lost password screen, which wp-login.php does not know and answers with
+     * the login form. An action WordPress does not know is the login form,
+     * unless something hooks login_form_{action}, which makes it that
+     * plugin's own screen (Vigilant's second factor among them). Vigilante
+     * Network Sync lets every action through, so ?action=anything showed the
+     * login form on a closed subsite.
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    private static function closes_this_request() {
+        // As sent, the way block_wp_login_access() and wp-login.php compare it:
+        // a method spelled "post" is not a POST, PHP reads no body for it and
+        // wp-login.php renders the form.
+        $method = isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : 'GET';
+        if ( 'POST' === $method ) {
+            return false;
+        }
+
+        if ( is_user_logged_in() ) {
+            return false;
+        }
+
+        // The re-login box that wp-admin opens when a session ends: it loads
+        // wp_login_url() with interim-login (wp-includes/functions.php:7594 and
+        // :7621 in 7.1.5), which here is this site's own wp-login.php. It
+        // passes with or without a cookie: after a logout in another tab, or
+        // when a remembered session expires, the browser has none left, and
+        // asking for one turned the box into a 404 (fourth blind round of
+        // 3.1.0, undoing the change of the third). It shows the form to anyone
+        // who asks for it, without the main site's address, and that costs
+        // nothing: this closing hides the form, it does not keep anyone out,
+        // since a POST always goes through.
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only whether the re-login box was asked for, read as wp-login.php reads it (:568); nothing is processed.
+        if ( isset( $_REQUEST['interim-login'] ) ) {
+            return false;
+        }
+
+        // The same proof block_wp_login_access() asks for: the pending session
+        // itself, not the cookie (trait-two-factor-session.php:91 and :201).
+        if ( isset( $_COOKIE['vigilante_2fa_token'] ) ) {
+            $pending = get_transient( 'vigilante_2fa_pending_' . sanitize_text_field( wp_unslash( $_COOKIE['vigilante_2fa_token'] ) ) );
+
+            if ( is_array( $pending ) && ! empty( $pending['user_id'] ) ) {
+                return false;
+            }
+        }
+
+        return self::asks_for_login_form();
+    }
+
+    /**
+     * Whether wp-login.php is about to render the login form for this request
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    private static function asks_for_login_form() {
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Which screen wp-login.php shows, decided as it decides it (:479-485); nothing is processed.
+        if ( isset( $_GET['key'] ) || isset( $_GET['checkemail'] ) ) {
+            return false;
+        }
+
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read as wp-login.php reads it (:476): only compared, below, with names of screens.
+        if ( ! isset( $_REQUEST['action'] ) || ! is_string( $_REQUEST['action'] ) ) {
+            return true;
+        }
+
+        foreach ( self::OTHER_LOGIN_SCREENS as $screen ) {
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Compared as sent, as wp-login.php compares it (:503); nothing is processed.
+            if ( $screen === $_REQUEST['action'] ) {
+                return false;
+            }
+        }
+
+        global $wp_filter;
+
+        foreach ( array_keys( (array) $wp_filter ) as $hook ) {
+            if ( 0 !== strpos( (string) $hook, 'login_form_' ) || 'login_form_login' === $hook ) {
+                continue;
+            }
+
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Compared as sent with the action a hooked callback answers, which is what has_filter( 'login_form_' . $action ) asks in wp-login.php (:503).
+            if ( substr( (string) $hook, strlen( 'login_form_' ) ) === $_REQUEST['action'] && has_filter( $hook ) ) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Record in the activity log of this site that its closed login screen was asked for
+     *
+     * @since 3.1.0
+     */
+    private static function log_closed_login_attempt() {
+        if ( ! class_exists( 'Vigilante_Activity_Log' ) || ! class_exists( 'Vigilante_Database' ) ) {
+            return;
+        }
+
+        $activity_log = new Vigilante_Activity_Log( new Vigilante_Settings(), new Vigilante_Database() );
+        $activity_log->log(
+            'login',
+            'hidden_login_access',
+            __( 'Attempt to access hidden wp-login.php', 'vigilante' ),
+            array( 'request_uri' => Vigilante_IP_Utils::request_uri() ),
+            'warning'
+        );
+    }
+
+    /**
+     * Serve the 404 of the hidden login and end the request
+     *
+     * The same answer Vigilant gives on every path it hides: status 404, the
+     * copy of the 404 page this site served to a visitor without a session,
+     * with the path that was asked for in place of the token it was taken
+     * with, and no cookie except those that clear one; the plain page of the
+     * hidden login when there is no valid copy for the current theme and
+     * address. It depends on no instance and on no custom login URL, so it
+     * works on a site that has none, and it never returns.
+     *
+     * Public for Vigilante Network Sync, which until 3.1.0 kept its own copy
+     * of this answer.
+     *
+     * @since 3.1.0
+     *
+     * @return never
+     */
+    public static function send_login_not_found() {
+        self::send_not_found();
+        exit;
     }
 
     /**
@@ -1378,14 +1894,14 @@ class Vigilante_Login_Security {
      */
     private function get_previous_lockout_count( $ip ) {
         $transient_key = 'vigilante_lockout_count_' . md5( $ip );
-        $count = get_transient( $transient_key );
+        $count = Vigilante_Settings::shared_transient_get( $transient_key );
 
         if ( false === $count ) {
             $count = 0;
         }
 
         // Increment and store
-        set_transient( $transient_key, $count + 1, DAY_IN_SECONDS );
+        Vigilante_Settings::shared_transient_set( $transient_key, $count + 1, DAY_IN_SECONDS );
 
         return $count;
     }
@@ -1399,8 +1915,17 @@ class Vigilante_Login_Security {
     public function handle_successful_login( $user_login, $user ) {
         $ip = $this->database->get_client_ip();
 
-        // Clear any failed attempts for this IP
-        $this->database->reset_login_attempts( $ip );
+        // Clear the failed attempts of this IP against this account, typed as
+        // its user name or as its email address, and leave a lockout that is
+        // still running. Until 3.1.0 a good login cleared the failures of the
+        // address against every account, so anyone with an account of their
+        // own (a shop customer, an open registration) logged in every few
+        // failures against somebody else's and the limit was never reached
+        // (fourth blind round of 3.1.0; on a network, since 3.1.0, for the
+        // attempts of the whole network). And a login that gets through by a
+        // way that does not ask the lockout (a whitelisted address, another
+        // plugin's form) is no reason to open the site to that address.
+        $this->database->reset_login_attempts( $ip, true, self::names_of_this_account( $user ) );
 
         // Log the successful login
         if ( $this->activity_log ) {
@@ -1568,8 +2093,11 @@ class Vigilante_Login_Security {
      * @param WP_User $user       User object.
      */
     public function notify_admin_login( $user_login, $user ) {
-        // Only notify for admin users
-        if ( ! user_can( $user, 'administrator' ) ) {
+        // Only notify for admin users. On a migrated network, an administrator
+        // of any site: with the subsites closed, the main site's form is where
+        // they all sign in, and their role there may be none (second blind
+        // round of 3.1.0, phase 5). Elsewhere, as always.
+        if ( ! Vigilante_Settings::is_policy_admin( $user ) ) {
             return;
         }
 
@@ -1667,7 +2195,19 @@ class Vigilante_Login_Security {
      * @return bool
      */
     private function is_ip_whitelisted( $ip ) {
-        $whitelist = $this->options['ip_whitelist'] ?? array();
+        // When the attempts of the whole network go to one table (3.1.0), the
+        // exemption from that count and from its lockout has to be the
+        // network's too: the main site's list, which on a migrated network only
+        // a network administrator changes. A site's own list let that site's
+        // administrator switch the brute force limit off, through its login
+        // form, for every account of the network (second blind round of 3.1.0,
+        // phase 5). This list has no field on any screen.
+        if ( $this->database->login_counter_is_shared() ) {
+            $main      = Vigilante_Settings::get_blog_raw( (int) get_main_site_id( (int) get_main_network_id() ), array() );
+            $whitelist = ( is_array( $main ) && isset( $main['login_security']['ip_whitelist'] ) && is_array( $main['login_security']['ip_whitelist'] ) ) ? $main['login_security']['ip_whitelist'] : array();
+        } else {
+            $whitelist = $this->options['ip_whitelist'] ?? array();
+        }
 
         return Vigilante_IP_Utils::in_list( $ip, $whitelist );
     }
@@ -2040,6 +2580,70 @@ class Vigilante_Login_Security {
      */
     private function get_notification_email() {
         return Vigilante_Email_Template::get_admin_recipients();
+    }
+
+    /**
+     * The names a failed attempt against this account was recorded under, and nobody else's
+     *
+     * Its user name and its email address, as record_login_attempt() stores
+     * them, but only one that, typed at the login, leads to this account and
+     * to no other: WordPress tries a typed name as a user name and as an
+     * email address (wp-includes/user.php:271-275 in 7.1.5), so an account
+     * whose user name is somebody else's email address, or whose email
+     * address sanitize_user() turns into somebody else's user name, cleared
+     * the failures against that other account with its own good login (fifth
+     * blind round of 3.1.0, both found in 3.0.14 too).
+     *
+     * Never a name that fills the 60 characters of the column: the table
+     * stores a longer name cut to 60, so rows under such a name may be the
+     * failures typed with a longer email address of another account, whose
+     * first 60 characters are this account's user name or the start of its
+     * email address (sixth blind round of 3.1.0). An account with a name that
+     * long does not clear its own failures by logging in: they expire, as
+     * they did for everybody before 3.1.0 for those that were counted at all.
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $user The account that logged in.
+     * @return string[]
+     */
+    public static function names_of_this_account( $user ) {
+        if ( ! $user instanceof WP_User || empty( $user->ID ) ) {
+            return array();
+        }
+
+        $names = array();
+
+        foreach ( array( (string) $user->user_login, (string) $user->user_email ) as $raw ) {
+            // Looked up whole and as WordPress looks up what was typed:
+            // get_user_by() sanitizes a user name itself, as the login does a
+            // second time, and takes an email address as it comes. Not
+            // through sanitize_user() first, which turned an address with %XX
+            // into another account's (eighth blind round of 3.1.0). Deleted as
+            // stored, cut to the column.
+            $full = $raw;
+            $name = Vigilante_Database::login_attempt_name( $raw );
+
+            if ( '' === $name || in_array( $name, $names, true ) ) {
+                continue;
+            }
+
+            // At the length of the column it may be somebody else's cut name.
+            if ( ( function_exists( 'mb_strlen' ) ? mb_strlen( $name ) : strlen( $name ) ) >= Vigilante_Database::LOGIN_NAME_LENGTH ) {
+                continue;
+            }
+
+            $by_login = get_user_by( 'login', $full );
+            $by_email = get_user_by( 'email', $full );
+            $mine     = ( $by_login && (int) $by_login->ID === (int) $user->ID ) || ( $by_email && (int) $by_email->ID === (int) $user->ID );
+            $other    = ( $by_login && (int) $by_login->ID !== (int) $user->ID ) || ( $by_email && (int) $by_email->ID !== (int) $user->ID );
+
+            if ( $mine && ! $other ) {
+                $names[] = $name;
+            }
+        }
+
+        return $names;
     }
 
     /**

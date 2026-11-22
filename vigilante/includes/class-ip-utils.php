@@ -569,7 +569,7 @@ class Vigilante_IP_Utils {
      * @return string
      */
     public static function trusted_proxy_header() {
-        $options = get_option( 'vigilante_options' );
+        $options = Vigilante_Settings::get_stored( false );
         if ( is_array( $options ) && ! empty( $options['firewall']['trusted_proxy_header'] ) ) {
             $header = (string) $options['firewall']['trusted_proxy_header'];
             if ( isset( self::trusted_header_map()[ $header ] ) ) {
@@ -587,7 +587,7 @@ class Vigilante_IP_Utils {
      * @return string[]
      */
     public static function trusted_proxies() {
-        $options = get_option( 'vigilante_options' );
+        $options = Vigilante_Settings::get_stored( false );
         $list    = ( is_array( $options ) && isset( $options['firewall']['trusted_proxies'] ) ) ? $options['firewall']['trusted_proxies'] : array();
         return is_array( $list ) ? $list : array();
     }

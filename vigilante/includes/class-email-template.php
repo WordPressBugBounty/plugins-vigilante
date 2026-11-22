@@ -78,7 +78,7 @@ class Vigilante_Email_Template {
      * @return array Array of valid email addresses.
      */
     public static function get_admin_recipients() {
-        $options       = get_option( 'vigilante_options', array() );
+        $options       = Vigilante_Settings::get_stored( array() );
         $email_settings = isset( $options['email'] ) ? $options['email'] : array();
 
         $recipients = array();

@@ -25,6 +25,46 @@ class Vigilante_Settings {
     const OPTION_NAME = 'vigilante_options';
 
     /**
+     * The configuration of a whole network, as a network option of the main network
+     *
+     * One per installation, not one per network: wp-config.php and the root
+     * .htaccess belong to the installation (see owns_shared_files()), so a
+     * secondary network reads this one and does not change it. It holds every
+     * setting except the per-site ones (get_site_keys()), which each site keeps
+     * in its own vigilante_options. It only exists once the migration from the
+     * per-site configuration has finished, and its existence is what
+     * network_config_active() answers: until then every site keeps running on
+     * its own vigilante_options, exactly as in 3.0.x.
+     *
+     * @since 3.1.0
+     */
+    const NETWORK_OPTION = 'vigilante_network_options';
+
+    /**
+     * Small state of the network configuration, read together with it
+     *
+     * Holds the fingerprint of the copy kept on the main site (see store()),
+     * when the migration finished, and whether the network two factor policy
+     * has been confirmed. It is primed in the same query as NETWORK_OPTION, so
+     * reading it costs nothing more.
+     *
+     * @since 3.1.0
+     */
+    const NETWORK_STATE = 'vigilante_network_state';
+
+    /**
+     * What the last call to store() did, for the caller to tell the person
+     *
+     * @since 3.1.0
+     * @var array
+     */
+    private static $last_store = array(
+        'refused' => array(),
+        'network' => false,
+        'site'    => false,
+    );
+
+    /**
      * Cached options
      *
      * @var array|null
@@ -51,7 +91,7 @@ class Vigilante_Settings {
      * @return array Complete default options array
      */
     public function get_default_options() {
-        return array(
+        $defaults = array(
             // Module toggles - 8 modules that match tabs
             'modules' => array(
                 'firewall'         => true,
@@ -549,6 +589,17 @@ class Vigilante_Settings {
                 ),
             ),
         );
+
+        // The network admin of a migrated network (3.1.0): #11, hide Vigilant
+        // from the administrators of the sites. On a network only, so a single
+        // site reads and writes exactly what 3.0.14 did (poc/red-310-capa.sh).
+        if ( is_multisite() ) {
+            $defaults['network_admin'] = array(
+                'hide_from_site_admins' => false,
+            );
+        }
+
+        return $defaults;
     }
 
     /**
@@ -558,10 +609,26 @@ class Vigilante_Settings {
      */
     public function get_all_options() {
         if ( null === $this->options ) {
-            $saved = get_option( self::OPTION_NAME, array() );
+            // On a single site, and on a network not migrated yet, this is
+            // get_option( self::OPTION_NAME, array() ), as it always was.
+            $saved = self::get_stored( array() );
             $this->options = $this->array_merge_deep( $this->get_default_options(), $saved );
         }
         return $this->options;
+    }
+
+    /**
+     * A stored configuration merged with the defaults, as the plugin reads it
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $raw Configuration as stored.
+     * @return array
+     */
+    public static function effective( $raw ) {
+        $instance = new self();
+
+        return $instance->array_merge_deep( $instance->get_default_options(), is_array( $raw ) ? $raw : array() );
     }
 
     /**
@@ -687,7 +754,7 @@ class Vigilante_Settings {
      */
     public function save_options( $options ) {
         $this->options = null;
-        return update_option( self::OPTION_NAME, $options );
+        return self::store( $options );
     }
 
     /**
@@ -698,10 +765,10 @@ class Vigilante_Settings {
      * @return bool Success status.
      */
     public function update_section( $section, $data ) {
-        $options = get_option( self::OPTION_NAME, array() );
+        $options = self::get_stored( array() );
         $options[ $section ] = $data;
         $this->options = null;
-        return update_option( self::OPTION_NAME, $options );
+        return self::store( $options );
     }
 
     /**
@@ -711,14 +778,14 @@ class Vigilante_Settings {
      * @return bool Success status.
      */
     public function update_options( $sections ) {
-        $options = get_option( self::OPTION_NAME, array() );
-        
+        $options = self::get_stored( array() );
+
         foreach ( $sections as $section => $data ) {
             $options[ $section ] = $data;
         }
-        
+
         $this->options = null;
-        return update_option( self::OPTION_NAME, $options );
+        return self::store( $options );
     }
 
     /**
@@ -726,7 +793,989 @@ class Vigilante_Settings {
      */
     public function clear_cache() {
         $this->options = null;
+        self::flush_stored_cache();
+    }
+
+    /**
+     * Drop the cached copies of the stored configuration
+     *
+     * @since 3.1.0
+     */
+    public static function flush_stored_cache() {
         wp_cache_delete( self::OPTION_NAME, 'options' );
+
+        if ( is_multisite() ) {
+            $network_id = (int) get_main_network_id();
+            wp_cache_delete( $network_id . ':' . self::NETWORK_OPTION, 'site-options' );
+            wp_cache_delete( $network_id . ':' . self::NETWORK_STATE, 'site-options' );
+        }
+    }
+
+    /*
+     * ------------------------------------------------------------------
+     * The one reader and the one writer of the configuration (3.1.0)
+     * ------------------------------------------------------------------
+     *
+     * Every read of vigilante_options goes through get_stored(), and every
+     * write through store(). On a single site, and on a network that has not
+     * been migrated yet, they are get_option() and update_option() of
+     * vigilante_options, with the same arguments and the same results, so
+     * nothing changes there. On a migrated network they compose the network
+     * configuration with the per-site keys of the current site, and split a
+     * write back into the two, each with its own gate.
+     *
+     * The only other way in is get_site_raw() / put_site_raw(), this site's
+     * own copy as stored. Only the migrations written before 3.1.0 use them:
+     * they repair what an old version stored on this very site, and on a
+     * subsite of a migrated network that copy is what going back to 3.0.x
+     * reads, so it is repaired where it is. Anything new goes through store().
+     */
+
+    /**
+     * The per-site settings: what each site of a network keeps for itself
+     *
+     * Everything else is one configuration for the whole network. The shape is
+     * the one of get_user_data_keys(): section => keys. A dot inside a key
+     * names a key one level down (csp.report_uri is report_uri inside csp).
+     *
+     * Read from outside the plugin, like get_user_data_keys(): Vigilante
+     * Network Sync can ask this to know what a migrated network still keeps
+     * per site. Adding a key here moves it out of the network configuration,
+     * and needs a migration; renaming or removing the method changes what that
+     * plugin believes.
+     *
+     * On a single site there is nothing to separate and this list decides
+     * nothing.
+     *
+     * notify_on_login_url_change goes with custom_login_url: whether a site
+     * mails its users the new address is decided where that address is. As a
+     * network setting its box was only printed next to the address, read-only
+     * on every site and absent from the network admin, so nobody could change
+     * it, a site never sent the mail on changing its address, and every save
+     * of Login Security in the network admin switched it off (seen in the
+     * browser before the 3.1.0 release).
+     *
+     * @since 3.1.0
+     *
+     * @return array<string,string[]>
+     */
+    public static function get_site_keys() {
+        return array(
+            'firewall'         => array( 'ip_whitelist', 'ip_blacklist', 'ua_whitelist', 'ua_blacklist' ),
+            'login_security'   => array( 'ip_whitelist', 'custom_login_url', 'notify_on_login_url_change' ),
+            'activity_log'     => array( 'excluded_ips' ),
+            'email'            => array( 'additional_recipients' ),
+            'security_headers' => array( 'csp.report_uri' ),
+        );
+    }
+
+    /**
+     * get_site_keys() as paths into the options tree
+     *
+     * @since 3.1.0
+     *
+     * @return string[][]
+     */
+    private static function site_key_paths() {
+        $paths = array();
+
+        foreach ( self::get_site_keys() as $section => $keys ) {
+            foreach ( $keys as $key ) {
+                $paths[] = array_merge( array( $section ), explode( '.', $key ) );
+            }
+        }
+
+        return $paths;
+    }
+
+    /**
+     * Whether a dotted path (section.key or section.key.sub) is a per-site setting
+     *
+     * @since 3.1.0
+     *
+     * @param string $path Dotted path.
+     * @return bool
+     */
+    public static function is_site_key( $path ) {
+        foreach ( self::site_key_paths() as $site_path ) {
+            $site = implode( '.', $site_path );
+
+            if ( $path === $site || 0 === strpos( (string) $path, $site . '.' ) ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The value at a path of a tree, telling an absent key from a null one
+     *
+     * @since 3.1.0
+     *
+     * @param mixed    $tree  Tree.
+     * @param string[] $path  Path.
+     * @param bool     $found Set to whether the path exists.
+     * @return mixed
+     */
+    private static function path_get( $tree, $path, &$found ) {
+        $found = false;
+
+        foreach ( $path as $key ) {
+            if ( ! is_array( $tree ) || ! array_key_exists( $key, $tree ) ) {
+                return null;
+            }
+            $tree = $tree[ $key ];
+        }
+
+        $found = true;
+        return $tree;
+    }
+
+    /**
+     * Set the value at a path, creating the arrays on the way
+     *
+     * @since 3.1.0
+     *
+     * @param array    $tree  Tree, by reference.
+     * @param string[] $path  Path.
+     * @param mixed    $value Value.
+     */
+    private static function path_set( &$tree, $path, $value ) {
+        $key = array_shift( $path );
+
+        if ( ! is_array( $tree ) ) {
+            $tree = array();
+        }
+
+        if ( ! $path ) {
+            $tree[ $key ] = $value;
+            return;
+        }
+
+        if ( ! isset( $tree[ $key ] ) || ! is_array( $tree[ $key ] ) ) {
+            $tree[ $key ] = array();
+        }
+
+        self::path_set( $tree[ $key ], $path, $value );
+    }
+
+    /**
+     * Remove the value at a path, if it is there
+     *
+     * @since 3.1.0
+     *
+     * @param array    $tree Tree, by reference.
+     * @param string[] $path Path.
+     */
+    private static function path_unset( &$tree, $path ) {
+        $key = array_shift( $path );
+
+        if ( ! is_array( $tree ) || ! array_key_exists( $key, $tree ) ) {
+            return;
+        }
+
+        if ( ! $path ) {
+            unset( $tree[ $key ] );
+            return;
+        }
+
+        self::path_unset( $tree[ $key ], $path );
+    }
+
+    /**
+     * A configuration without its per-site settings
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $options Configuration.
+     * @return array
+     */
+    public static function strip_site_keys( $options ) {
+        $options = is_array( $options ) ? $options : array();
+
+        foreach ( self::site_key_paths() as $path ) {
+            self::path_unset( $options, $path );
+        }
+
+        return $options;
+    }
+
+    /**
+     * The network configuration with the per-site settings of one site on top
+     *
+     * A per-site setting the site never stored is left out, so it takes its
+     * default, never the value of another site.
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $network Network configuration.
+     * @param mixed $site    The site's own vigilante_options.
+     * @return array
+     */
+    private static function compose( $network, $site ) {
+        $options = self::strip_site_keys( $network );
+
+        foreach ( self::site_key_paths() as $path ) {
+            $found = false;
+            $value = self::path_get( $site, $path, $found );
+
+            if ( $found ) {
+                self::path_set( $options, $path, $value );
+            }
+        }
+
+        return $options;
+    }
+
+    /**
+     * A site's own vigilante_options with its network settings replaced
+     *
+     * What the main site keeps as its copy of the network configuration: the
+     * network settings given, and the per-site ones the site has stored.
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $network Network configuration.
+     * @param mixed $site    The site's own vigilante_options.
+     * @return array
+     */
+    public static function with_site_keys( $network, $site ) {
+        return self::compose( $network, $site );
+    }
+
+    /**
+     * Read the network configuration and its state in one query
+     *
+     * Every request on a network asks whether there is a network
+     * configuration, the ones that find none too, so the two network options
+     * are fetched together. Without a persistent object cache that is one
+     * query per request; wp_prime_network_option_caches() is WordPress 6.6, and
+     * before it each one is a query of its own.
+     *
+     * @since 3.1.0
+     */
+    private static function prime_network() {
+        static $primed = false;
+
+        if ( $primed || ! is_multisite() ) {
+            return;
+        }
+
+        $primed = true;
+
+        if ( function_exists( 'wp_prime_network_option_caches' ) ) {
+            // The ignore list of File Integrity is read on every request where
+            // the module is on, and on a migrated network it is the network's
+            // (3.1.0, #78): in the same query.
+            // So is the state of Under Attack, read by every request (3.4).
+            wp_prime_network_option_caches( (int) get_main_network_id(), array( self::NETWORK_OPTION, self::NETWORK_STATE, 'vigilante_ignored_files', 'vigilante_under_attack_mode' ) );
+        }
+    }
+
+    /**
+     * Whether the work that is the whole installation's runs once, from the main site (#78, PLAN 4.2 and 4.3)
+     *
+     * True on a migrated network with Vigilant active on the main site: there
+     * the main site scans the files for every site, keeps the results and the
+     * ignore list for the network, and runs the scheduled tasks, its daily
+     * maintenance doing what each site needs. False on a single site and on a
+     * network that has not been migrated, where every site does its own, as in
+     * 3.0.x: the change happens with the rest of the network configuration, and
+     * going back to 3.0.x gives each site what it had.
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    public static function network_tasks() {
+        if ( ! is_multisite() || ! self::network_config_active() ) {
+            return false;
+        }
+
+        // vigilante.php loads it with the plugin, but this class is also loaded
+        // on its own, without it: by vigilante_verify_after_upgrade() with the
+        // self-protection class, and by the harnesses that load a few classes
+        // (3.1.0, phase 5: a fatal error on a migrated network).
+        if ( ! class_exists( 'Vigilante_Network_Config' ) && defined( 'VIGILANTE_INCLUDES_DIR' ) && is_readable( VIGILANTE_INCLUDES_DIR . 'class-network-config.php' ) ) {
+            require_once VIGILANTE_INCLUDES_DIR . 'class-network-config.php';
+        }
+
+        return class_exists( 'Vigilante_Network_Config' ) && Vigilante_Network_Config::active_on_main_site();
+    }
+
+    /**
+     * Read an option of the work the main site does for the whole network (#78)
+     *
+     * The network's option on a network that works as one (network_tasks()),
+     * this site's own everywhere else, as always.
+     *
+     * @since 3.1.0
+     *
+     * @param string $name    Option name.
+     * @param mixed  $default Value when there is none.
+     * @return mixed
+     */
+    public static function task_option_get( $name, $default = false ) {
+        return self::network_tasks() ? get_network_option( (int) get_main_network_id(), $name, $default ) : get_option( $name, $default );
+    }
+
+    /**
+     * Write an option of the work the main site does for the whole network
+     *
+     * @since 3.1.0
+     *
+     * @param string    $name     Option name.
+     * @param mixed     $value    Value.
+     * @param bool|null $autoload Autoload of the site option, as update_option() takes it.
+     * @return bool
+     */
+    public static function task_option_update( $name, $value, $autoload = null ) {
+        if ( self::network_tasks() ) {
+            return update_network_option( (int) get_main_network_id(), $name, $value );
+        }
+
+        return null === $autoload ? update_option( $name, $value ) : update_option( $name, $value, $autoload );
+    }
+
+    /**
+     * Delete an option of the work the main site does for the whole network
+     *
+     * @since 3.1.0
+     *
+     * @param string $name Option name.
+     * @return bool
+     */
+    public static function task_option_delete( $name ) {
+        return self::network_tasks() ? delete_network_option( (int) get_main_network_id(), $name ) : delete_option( $name );
+    }
+
+    /**
+     * The network configuration as stored, or false when there is none
+     *
+     * @since 3.1.0
+     *
+     * @return array|false
+     */
+    public static function get_network_raw() {
+        if ( ! is_multisite() ) {
+            return false;
+        }
+
+        self::prime_network();
+        $value = get_network_option( (int) get_main_network_id(), self::NETWORK_OPTION, false );
+
+        return is_array( $value ) ? $value : false;
+    }
+
+    /**
+     * Whether this network runs on one network configuration
+     *
+     * True from the moment Vigilant reads the network option, and never
+     * before: while it is false every site runs on its own vigilante_options,
+     * as in 3.0.x, so between the update and the end of the migration, and
+     * during a migration that has not finished, it is false. Vigilante Network
+     * Sync asks this to stop writing the network settings into the subsites.
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    public static function network_config_active() {
+        return is_multisite() && false !== self::get_network_raw();
+    }
+
+    /**
+     * The state of the network configuration (see NETWORK_STATE)
+     *
+     * @since 3.1.0
+     *
+     * @return array
+     */
+    public static function get_network_state() {
+        if ( ! is_multisite() ) {
+            return array();
+        }
+
+        self::prime_network();
+        $state = get_network_option( (int) get_main_network_id(), self::NETWORK_STATE, array() );
+
+        return is_array( $state ) ? $state : array();
+    }
+
+    /**
+     * Change some keys of the network state
+     *
+     * @since 3.1.0
+     *
+     * @param array $changes Keys to set.
+     * @return bool
+     */
+    public static function update_network_state( $changes ) {
+        if ( ! is_multisite() ) {
+            return false;
+        }
+
+        $state = array_merge( self::get_network_state(), (array) $changes );
+
+        return update_network_option( (int) get_main_network_id(), self::NETWORK_STATE, $state );
+    }
+
+    /**
+     * Whether the network two factor policy is the one in force
+     *
+     * After the migration the network configuration holds the two factor
+     * policy of the main site, but until a network administrator confirms it,
+     * what each site asked for keeps applying, as in 3.0.x: switching from the
+     * union of every site to one policy can ask less of some accounts, and that
+     * is not done in silence (PLAN 3.2). The migration confirms it by itself
+     * when every site asked exactly what the main site asks.
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    public static function network_two_factor_confirmed() {
+        if ( ! self::network_config_active() ) {
+            return false;
+        }
+
+        $state = self::get_network_state();
+
+        return isset( $state['two_factor'] ) && 'network' === $state['two_factor'];
+    }
+
+    /**
+     * The configuration as stored, before the defaults
+     *
+     * The one reader. On a single site, and on a network not migrated yet, it
+     * is get_option( 'vigilante_options', $default ). On a migrated network it
+     * is the network configuration with this site's per-site settings on top,
+     * in the same shape, so every caller that used to read the option reads
+     * this instead and keeps working.
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $default What to return when nothing is stored (single site or before the migration).
+     * @return mixed
+     */
+    public static function get_stored( $default = array() ) {
+        if ( ! self::network_config_active() ) {
+            return get_option( self::OPTION_NAME, $default );
+        }
+
+        $site = get_option( self::OPTION_NAME, array() );
+
+        return self::compose( self::get_network_raw(), is_array( $site ) ? $site : array() );
+    }
+
+    /**
+     * This site's own vigilante_options, as stored, whatever the network does
+     *
+     * See the note above get_site_keys(): for the migrations written before
+     * 3.1.0, and for what only that copy can answer (whether this site ever
+     * stored anything).
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $default What to return when nothing is stored.
+     * @return mixed
+     */
+    public static function get_site_raw( $default = array() ) {
+        return get_option( self::OPTION_NAME, $default );
+    }
+
+    /**
+     * Write this site's own vigilante_options as given
+     *
+     * Only for the migrations written before 3.1.0 (see the note above
+     * get_site_keys()). On a migrated network it does not reach the network
+     * configuration.
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $options Configuration to store.
+     * @return bool
+     */
+    public static function put_site_raw( $options ) {
+        return update_option( self::OPTION_NAME, $options );
+    }
+
+    /**
+     * Another site's own vigilante_options, as stored
+     *
+     * @since 3.1.0
+     *
+     * @param int   $blog_id Site ID.
+     * @param mixed $default What to return when nothing is stored.
+     * @return mixed
+     */
+    public static function get_blog_raw( $blog_id, $default = array() ) {
+        return get_blog_option( (int) $blog_id, self::OPTION_NAME, $default );
+    }
+
+    /**
+     * The configuration that governs the installation, as stored
+     *
+     * The main site's on a network not migrated yet, the network one after;
+     * on a single site, the site's own. For readers on another site that need
+     * what the main site decides (the shared files, the two factor policy).
+     *
+     * @since 3.1.0
+     *
+     * @return array
+     */
+    public static function get_main_stored() {
+        if ( ! is_multisite() ) {
+            $own = get_option( self::OPTION_NAME, array() );
+            return is_array( $own ) ? $own : array();
+        }
+
+        if ( self::network_config_active() ) {
+            return self::compose( self::get_network_raw(), self::get_blog_raw( get_main_site_id(), array() ) );
+        }
+
+        $main = self::get_blog_raw( get_main_site_id(), array() );
+
+        return is_array( $main ) ? $main : array();
+    }
+
+    /**
+     * What the last store() refused, wrote and did not write
+     *
+     * 'refused' lists, as dotted paths, the network settings the request tried
+     * to change and could not (a subsite, or a user without network rights),
+     * or the per-site ones without the right on this site.
+     *
+     * @since 3.1.0
+     *
+     * @return array { refused: string[], network: bool, site: bool }
+     */
+    public static function last_store_report() {
+        return self::$last_store;
+    }
+
+    /**
+     * The one writer of the configuration
+     *
+     * On a single site, and on a network not migrated yet, this is
+     * update_option( 'vigilante_options', $options ) and returns what it
+     * returns. On a migrated network it splits the configuration in two:
+     *
+     * - The network settings go to the network option, and only from the site
+     *   that owns the shared files with a user who may write them
+     *   (can_write_shared_files()), or as a write with no user behind it
+     *   ('system', such as the end of Under Attack) from that same site. A
+     *   network setting that arrives from anywhere else is not stored, and
+     *   last_store_report() says which. Every network write is copied into the
+     *   main site's vigilante_options too, so going back to 3.0.x leaves the
+     *   main site, which governs the shared files there, with what was
+     *   configured last.
+     * - The per-site settings go to this site's vigilante_options, and need
+     *   manage_options on this site (or 'system'). The site's copy of the
+     *   network settings, which no longer governs anything here, is left as it
+     *   was: it is what going back to 3.0.x reads on a subsite.
+     *
+     * What the caller passes is the whole configuration, as get_stored()
+     * returned it with the caller's changes on top. Network settings are
+     * compared with what is stored, merged with the defaults on both sides and
+     * validated, so only a real change counts as one.
+     *
+     * @since 3.1.0
+     *
+     * A screen of a site (site_screen) never changes a network setting, not
+     * even for a network administrator on the main site: on a migrated network
+     * those are changed from the network admin only (decision 4 of the 3.1.0
+     * plan), and the site screens show them read-only.
+     *
+     * @param mixed $options Whole configuration to store.
+     * @param array $args    { system: bool, a write with no user behind it;
+     *                         site_screen: bool, sent from a screen of a site }.
+     * @return bool Whether anything was written.
+     */
+    public static function store( $options, $args = array() ) {
+        $args             = wp_parse_args( $args, array( 'system' => false, 'site_screen' => false ) );
+        self::$last_store = array(
+            'refused' => array(),
+            'network' => false,
+            'site'    => false,
+        );
+
+        if ( ! self::network_config_active() ) {
+            return update_option( self::OPTION_NAME, $options );
+        }
+
+        $options  = is_array( $options ) ? $options : array();
+        $instance = new self();
+        $network  = self::get_network_raw();
+        $site_raw = get_option( self::OPTION_NAME, array() );
+        $site_raw = is_array( $site_raw ) ? $site_raw : array();
+
+        // Network part.
+        $given   = self::normalize_network( $options );
+        $current = self::effective( self::strip_site_keys( $network ) );
+        $changed = self::changed_paths( $current, self::effective( $given ) );
+
+        $new_network = null;
+        if ( $changed ) {
+            $may = self::owns_shared_files() && ( ! empty( $args['system'] ) || self::can_write_shared_files() );
+
+            if ( ! empty( $args['site_screen'] ) && empty( $args['system'] ) ) {
+                $may = false;
+            }
+
+            if ( $may ) {
+                $new_network = $given;
+            } else {
+                self::$last_store['refused'] = $changed;
+            }
+        }
+
+        // Per-site part: the given tree decides each per-site key, present or
+        // absent, as replacing the whole option did before.
+        $new_site = $site_raw;
+        foreach ( self::site_key_paths() as $path ) {
+            $found = false;
+            $value = self::path_get( $options, $path, $found );
+
+            if ( $found ) {
+                self::path_set( $new_site, $path, $value );
+            } else {
+                self::path_unset( $new_site, $path );
+            }
+        }
+
+        $site_changed = array();
+        foreach ( self::site_key_paths() as $path ) {
+            $found_old = false;
+            $found_new = false;
+            $old       = self::path_get( $site_raw, $path, $found_old );
+            $new       = self::path_get( $new_site, $path, $found_new );
+
+            if ( $found_old === $found_new && $old === $new ) {
+                continue;
+            }
+
+            $dotted = implode( '.', $path );
+
+            if ( empty( $args['system'] ) && ! self::may_write_site_key( $dotted ) ) {
+                self::$last_store['refused'][] = $dotted;
+
+                // Put back what was stored, present or absent.
+                if ( $found_old ) {
+                    self::path_set( $new_site, $path, $old );
+                } else {
+                    self::path_unset( $new_site, $path );
+                }
+                continue;
+            }
+
+            $site_changed[] = $dotted;
+        }
+
+        $wrote = false;
+
+        if ( null !== $new_network ) {
+            $wrote = update_network_option( (int) get_main_network_id(), self::NETWORK_OPTION, $new_network );
+
+            self::$last_store['network'] = (bool) $wrote;
+
+            // The main site's copy (owns_shared_files() holds, so this is the main site).
+            $new_site = self::compose( $new_network, $new_site );
+        }
+
+        if ( null !== $new_network || $site_changed ) {
+            $site_wrote                = update_option( self::OPTION_NAME, $new_site );
+            self::$last_store['site'] = (bool) $site_wrote;
+            $wrote                     = $wrote || $site_wrote;
+        }
+
+        // A write of the network makes the main site's copy the network again.
+        // A write of only its own keys keeps the copy noted as in step only if
+        // it was: a copy that 3.0.x changed while the plugin was downgraded is
+        // still for check_main_copy() to read, and noting it here lost that
+        // change (first blind round of 3.1.0, phase 5).
+        if ( null !== $new_network || ( $site_changed && self::owns_shared_files() && self::main_copy_in_step( $site_raw ) ) ) {
+            self::remember_main_copy();
+        }
+
+        return $wrote;
+    }
+
+    /**
+     * Whether a form field of the admin holds a per-site setting
+     *
+     * Takes the field name as the forms print it (firewall[ip_whitelist],
+     * user_security[password_policy][affected_roles][]) and answers whether it
+     * is one of get_site_keys() or inside one. A name that is not a setting of
+     * vigilante_options answers false.
+     *
+     * @since 3.1.0
+     *
+     * @param string $name Field name.
+     * @return bool
+     */
+    public static function is_site_field( $name ) {
+        $name = (string) $name;
+
+        if ( '[]' === substr( $name, -2 ) ) {
+            $name = substr( $name, 0, -2 );
+        }
+
+        if ( ! preg_match( '/^([a-z0-9_]+)((?:\[[a-z0-9_]+\])*)$/', $name, $m ) ) {
+            return false;
+        }
+
+        $path = array( $m[1] );
+        if ( '' !== $m[2] ) {
+            $path = array_merge( $path, explode( '][', trim( $m[2], '[]' ) ) );
+        }
+
+        foreach ( self::site_key_paths() as $site ) {
+            if ( array_slice( $path, 0, count( $site ) ) === $site ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether Vigilant is hidden from the current user (#11)
+     *
+     * On a migrated network the network administrator can hide Vigilant from
+     * the administrators of the sites (R4 of the 3.1.0 sketches): they do not
+     * see its menu, its pages answer as without permission and so do its AJAX
+     * handlers, except the ones for the user's own authenticator app. Network
+     * administrators keep seeing it on every site and manage the per-site
+     * settings there.
+     *
+     * @since 3.1.0
+     *
+     * @return bool
+     */
+    public static function hidden_from_current_user() {
+        if ( ! is_multisite() || ! self::network_config_active() || current_user_can( 'manage_network_options' ) ) {
+            return false;
+        }
+
+        $network = self::get_network_raw();
+
+        return ! empty( $network['network_admin']['hide_from_site_admins'] );
+    }
+
+    /**
+     * The given configuration with the per-site settings of another one
+     *
+     * The network admin edits the network settings only: what each site keeps
+     * for itself (get_site_keys()) is edited on that site (R3 of the 3.1.0
+     * sketches). A save, a reset, a preset or an import sent from there could
+     * otherwise clear the main site's lists, which store() writes to the main
+     * site because that is where the request runs.
+     *
+     * @since 3.1.0
+     *
+     * @param array $options Configuration to store.
+     * @param array $from    Configuration whose per-site settings win, present or absent.
+     * @return array
+     */
+    public static function with_site_keys_of( $options, $from ) {
+        $options = is_array( $options ) ? $options : array();
+        $from    = is_array( $from ) ? $from : array();
+
+        foreach ( self::site_key_paths() as $path ) {
+            $found = false;
+            $value = self::path_get( $from, $path, $found );
+
+            if ( $found ) {
+                self::path_set( $options, $path, $value );
+            } else {
+                self::path_unset( $options, $path );
+            }
+        }
+
+        return $options;
+    }
+
+    /**
+     * Whether the current request may change one per-site setting of this site
+     *
+     * manage_options on this site, except for the two whitelists of the site
+     * that owns the shared files: they also build the .htaccess rules of every
+     * site, so there they need the network rights they needed in 3.0.x
+     * (get_main_site_file_settings(), 2.11.6; R3 of the 3.1.0 sketches).
+     *
+     * Two more per-site keys act on every site when they are the main site's,
+     * and need network rights there too. The CSP report address goes into the
+     * .htaccess of the whole network, so the browsers of every visitor of
+     * every site send their violation reports to it; in 3.0.x the whole
+     * headers section was locked for an administrator of the main site without
+     * network rights. And the login address of the main site is where every
+     * subsite that shares its domain signs in, and whether their own login
+     * screen is closed (phase 4). Found by the first blind round of 3.1.0.
+     *
+     * @since 3.1.0
+     *
+     * @param string $path Dotted path of the per-site setting.
+     * @return bool
+     */
+    public static function may_write_site_key( $path ) {
+        // The main site's own keys that act on the whole network: the CSP
+        // report address and the login address (first blind round of 3.1.0),
+        // the login whitelist, which exempts from the network's login lockout,
+        // and the alert recipients, who get the network's scan and
+        // self-protection mail (second blind round).
+        if ( self::owns_shared_files() && in_array( $path, array( 'security_headers.csp.report_uri', 'login_security.custom_login_url', 'login_security.ip_whitelist', 'email.additional_recipients' ), true ) ) {
+            return self::can_write_shared_files();
+        }
+
+        if ( self::owns_shared_files() ) {
+            foreach ( self::get_main_site_file_settings() as $section => $keys ) {
+                if ( in_array( $path, array_map( function ( $key ) use ( $section ) {
+                    return $section . '.' . $key;
+                }, $keys ), true ) ) {
+                    return self::can_write_shared_files();
+                }
+            }
+        }
+
+        if ( defined( 'WP_CLI' ) && WP_CLI && ! get_current_user_id() ) {
+            return true;
+        }
+
+        return current_user_can( 'manage_options' );
+    }
+
+    /**
+     * A configuration as the network option stores it
+     *
+     * Merged with the defaults first, so every section and module switch is
+     * there (validate_options() turns a missing module switch into false), then
+     * validated, then without the per-site settings.
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $options Configuration.
+     * @return array
+     */
+    public static function normalize_network( $options ) {
+        $instance = new self();
+
+        return self::strip_site_keys( $instance->validate_options( self::effective( self::strip_site_keys( $options ) ) ) );
+    }
+
+    /**
+     * Leaf paths whose values differ between two configurations
+     *
+     * Associative arrays are walked, lists are compared whole, and a path
+     * present on one side only counts as different.
+     *
+     * @since 3.1.0
+     *
+     * @param array  $a      One configuration.
+     * @param array  $b      The other.
+     * @param string $prefix Path so far.
+     * @return string[] Dotted paths.
+     */
+    public static function changed_paths( $a, $b, $prefix = '' ) {
+        $a       = is_array( $a ) ? $a : array();
+        $b       = is_array( $b ) ? $b : array();
+        $changed = array();
+
+        foreach ( array_unique( array_merge( array_keys( $a ), array_keys( $b ) ) ) as $key ) {
+            $path = '' === $prefix ? (string) $key : $prefix . '.' . $key;
+
+            if ( ! array_key_exists( $key, $a ) || ! array_key_exists( $key, $b ) ) {
+                $changed[] = $path;
+                continue;
+            }
+
+            $x = $a[ $key ];
+            $y = $b[ $key ];
+
+            if ( is_array( $x ) && is_array( $y ) && ! ( self::is_list( $x ) && self::is_list( $y ) ) ) {
+                $changed = array_merge( $changed, self::changed_paths( $x, $y, $path ) );
+            } elseif ( $x !== $y ) {
+                $changed[] = $path;
+            }
+        }
+
+        return $changed;
+    }
+
+    /**
+     * Fingerprint of the network settings in a stored configuration
+     *
+     * Merged with the defaults and with the keys of every associative array
+     * sorted, so the same values always give the same fingerprint, whatever
+     * order a writer left them in.
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $raw Configuration as stored.
+     * @return string
+     */
+    public static function fingerprint( $raw ) {
+        $canonical = self::canonical( self::strip_site_keys( self::effective( $raw ) ) );
+
+        return md5( wp_json_encode( $canonical ) );
+    }
+
+    /**
+     * Sort the keys of every associative array, recursively
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $value Value.
+     * @return mixed
+     */
+    private static function canonical( $value ) {
+        if ( ! is_array( $value ) ) {
+            return $value;
+        }
+
+        foreach ( $value as $key => $item ) {
+            $value[ $key ] = self::canonical( $item );
+        }
+
+        if ( ! self::is_list( $value ) ) {
+            ksort( $value );
+        }
+
+        return $value;
+    }
+
+    /**
+     * Whether the main site's copy, as it was read, is the one last noted
+     *
+     * With nothing noted yet there is nothing to lose, and it counts as in
+     * step, as check_main_copy() does.
+     *
+     * @since 3.1.0
+     *
+     * @param mixed $site_raw The main site's vigilante_options before the write.
+     * @return bool
+     */
+    private static function main_copy_in_step( $site_raw ) {
+        $state = self::get_network_state();
+
+        return empty( $state['mirror'] ) || $state['mirror'] === self::fingerprint( $site_raw );
+    }
+
+    /**
+     * Note the fingerprint of the main site's copy of the network settings
+     *
+     * Read back from what was stored, because the sanitize callback of the
+     * option may fill in what the write did not carry. A later difference
+     * means something other than store() changed the main site's copy, such as
+     * 3.0.x after going back to it, and Vigilante_Network_Config takes the main
+     * site as the source again.
+     *
+     * @since 3.1.0
+     */
+    private static function remember_main_copy() {
+        wp_cache_delete( self::OPTION_NAME, 'options' );
+        self::update_network_state( array( 'mirror' => self::fingerprint( get_option( self::OPTION_NAME, array() ) ) ) );
     }
 
     /**
@@ -811,6 +1860,19 @@ class Vigilante_Settings {
      */
     public static function get_shared_files_notice() {
         return __( 'These settings are written to wp-config.php and .htaccess, files the whole network shares. So that one site cannot overwrite another, they are managed from the main site of the network by a network administrator.', 'vigilante' );
+    }
+
+    /**
+     * What a write that store() refused in part is told, on a migrated network
+     *
+     * The second half is the notice of the approved sketches (S1).
+     *
+     * @since 3.1.0
+     *
+     * @return string
+     */
+    public static function get_network_refused_notice() {
+        return __( 'Some of these settings were not saved. Settings marked Network apply to every site and only a network administrator can change them.', 'vigilante' );
     }
 
     /**
@@ -967,9 +2029,8 @@ class Vigilante_Settings {
      * @return array The two_factor section that applies.
      */
     public static function two_factor_policy() {
-        $options = is_multisite()
-            ? get_blog_option( get_main_site_id(), self::OPTION_NAME, array() )
-            : get_option( self::OPTION_NAME, array() );
+        // The main site's on a network not migrated yet, the network one after.
+        $options = self::get_main_stored();
 
         if ( ! is_array( $options ) ) {
             return array();
@@ -1181,7 +2242,31 @@ class Vigilante_Settings {
             return self::two_factor_site_requires( $policy, $user, $roles ) ? array( $policy ) : array();
         }
 
+        /*
+         * A migrated network whose network two factor policy has been
+         * confirmed: one policy, which reaches the account when it holds an
+         * enforced role on any site of the network, a super administrator
+         * counting as an administrator (PLAN 3.5). Until it is confirmed, the
+         * union below keeps applying, read from what each site stored, as in
+         * 3.0.x: after the migration a subsite's copy of its two factor
+         * settings governs nothing else, but it still says what that site
+         * asked for, and dropping it before a network administrator agrees
+         * could ask less of some accounts in silence (PLAN 3.2).
+         */
+        if ( self::network_two_factor_confirmed() ) {
+            $network = self::effective( self::get_network_raw() );
+
+            if ( empty( $network['modules']['login_security'] ) || empty( $network['login_security']['two_factor'] ) || ! is_array( $network['login_security']['two_factor'] ) ) {
+                return array();
+            }
+
+            $policy = $network['login_security']['two_factor'];
+
+            return self::two_factor_site_requires( $policy, $user, self::network_roles_of( $user ) ) ? array( $policy ) : array();
+        }
+
         $demands  = array();
+        $sites    = self::sites_asking_two_factor();
         $blog_ids = array( (int) get_main_site_id() );
 
         /*
@@ -1197,7 +2282,11 @@ class Vigilante_Settings {
          * per hook.
          */
         if ( is_super_admin( $user->ID ) ) {
-            $blog_ids = array_merge( $blog_ids, get_sites( array( 'fields' => 'ids', 'number' => 200 ) ) );
+            // Every site that asks, with no cap: until 3.1.0 this was the first
+            // 200 sites of get_sites(), so on a larger network the sites past
+            // them did not reach the super administrators (measured with 203
+            // sites in phase 1 of 3.1.0).
+            $blog_ids = array_merge( $blog_ids, array_keys( $sites ) );
         }
 
         foreach ( get_blogs_of_user( $user->ID ) as $blog ) {
@@ -1207,7 +2296,19 @@ class Vigilante_Settings {
         }
 
         foreach ( array_unique( $blog_ids ) as $blog_id ) {
-            $options = get_blog_option( $blog_id, self::OPTION_NAME, array() );
+            // What each site asks for, read once for the whole network
+            // (sites_asking_two_factor()): one query per site on every hook
+            // of every screen was what a super administrator paid until 3.1.0.
+            // The site of this request is read as always, through get_option()
+            // and its filters, which costs nothing: it is loaded already.
+            if ( (int) get_current_blog_id() === (int) $blog_id ) {
+                $options = self::get_blog_raw( $blog_id, array() );
+            } else {
+                $options = isset( $sites[ $blog_id ] ) ? array(
+                    'modules'        => array( 'login_security' => true ),
+                    'login_security' => array( 'two_factor' => $sites[ $blog_id ] ),
+                ) : array();
+            }
 
             if ( ! is_array( $options ) || empty( $options['login_security']['two_factor'] ) ) {
                 continue;
@@ -1245,6 +2346,97 @@ class Vigilante_Settings {
     }
 
     /**
+     * Network transient with the two factor settings of every site that asks for a second factor
+     *
+     * @since 3.1.0
+     */
+    const TWO_FACTOR_SITES = 'vigilante_2fa_site_policies';
+
+    /**
+     * The two factor settings of every site of the network that asks for a second factor
+     *
+     * For the union of two_factor_demands_for(), which applies until a
+     * network administrator confirms the network policy, and on networks not
+     * migrated. Read from each site's table without switching to it, kept for
+     * the network, and forgotten whenever a site's settings change
+     * (forget_two_factor_sites(), hooked in vigilante.php) or after twelve
+     * hours. Only the sites whose Login Security module is on and that store
+     * a two factor section, as the union reads them.
+     *
+     * @since 3.1.0
+     *
+     * @return array<int,array> Site ID => its two_factor settings.
+     */
+    private static function sites_asking_two_factor() {
+        $cached = get_site_transient( self::TWO_FACTOR_SITES );
+
+        if ( is_array( $cached ) && isset( $cached['sites'] ) && is_array( $cached['sites'] ) ) {
+            return $cached['sites'];
+        }
+
+        global $wpdb;
+
+        $mark  = self::two_factor_sites_mark();
+        $sites = array();
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- every site of the installation, in order; read when the map is rebuilt.
+        $ids = $wpdb->get_col( "SELECT blog_id FROM {$wpdb->blogs} ORDER BY blog_id ASC" );
+
+        foreach ( (array) $ids as $id ) {
+            $table    = $wpdb->get_blog_prefix( (int) $id ) . 'options';
+            $suppress = $wpdb->suppress_errors( true );
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.NotPrepared -- one row of another site's options table, named with %i (WordPress 6.2+, the plugin's minimum), without switch_to_blog(), which would load every option of every site; read when the map is rebuilt.
+            $raw = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $table, self::OPTION_NAME ) );
+            $wpdb->suppress_errors( $suppress );
+
+            $options = null === $raw ? false : maybe_unserialize( $raw );
+
+            if ( is_array( $options )
+                && ! empty( $options['modules']['login_security'] )
+                && ! empty( $options['login_security']['two_factor'] )
+                && is_array( $options['login_security']['two_factor'] ) ) {
+                $sites[ (int) $id ] = $options['login_security']['two_factor'];
+            }
+        }
+
+        // Kept only if no site changed while it was read: otherwise this
+        // request uses what it read, and the next one reads again.
+        if ( self::two_factor_sites_mark() === $mark ) {
+            set_site_transient( self::TWO_FACTOR_SITES, array( 'sites' => $sites ), 12 * HOUR_IN_SECONDS );
+        }
+
+        return $sites;
+    }
+
+    /**
+     * Forget the map of the sites that ask for a second factor, after a site's settings changed
+     *
+     * @since 3.1.0
+     */
+    public static function forget_two_factor_sites() {
+        if ( is_multisite() ) {
+            delete_site_transient( self::TWO_FACTOR_SITES );
+            // A request that is rebuilding the map at this moment read some
+            // sites before this change: the mark tells it not to keep what it
+            // read (second blind round of 3.1.0, phase 5).
+            update_network_option( (int) get_main_network_id(), self::TWO_FACTOR_SITES . '_changed', (string) microtime( true ) );
+        }
+    }
+
+    /**
+     * The mark forget_two_factor_sites() leaves, read from the table
+     *
+     * @since 3.1.0
+     *
+     * @return string
+     */
+    private static function two_factor_sites_mark() {
+        $network = (int) get_main_network_id();
+        wp_cache_delete( $network . ':' . self::TWO_FACTOR_SITES . '_changed', 'site-options' );
+
+        return (string) get_network_option( $network, self::TWO_FACTOR_SITES . '_changed', '' );
+    }
+
+    /**
      * Whether one site's two factor settings cover this account
      *
      * @since 2.11.10
@@ -1271,12 +2463,101 @@ class Vigilante_Settings {
     }
 
     /**
+     * The roles a policy of Vigilant reads for this account (PLAN 3.5)
+     *
+     * Password policy, password expiry, session limits and the alerts about
+     * administrators ask by role, and roles belong to each site. On a single
+     * site, and on a network not migrated yet, the roles on this site, as
+     * always. On a migrated network the policy is the network's, and it
+     * reaches the account when it holds an affected role on any site of the
+     * network, a super administrator counting as an administrator: the same
+     * rule as the second factor since 2.11.10 (approved on 19 Nov 2026).
+     *
+     * @since 3.1.0
+     *
+     * @param WP_User|int $user Account.
+     * @return string[]
+     */
+    public static function policy_roles_of( $user ) {
+        if ( ! ( $user instanceof WP_User ) ) {
+            $user = get_userdata( absint( $user ) );
+        }
+        if ( ! $user ) {
+            return array();
+        }
+
+        if ( ! is_multisite() || ! self::network_config_active() ) {
+            return ( isset( $user->roles ) && is_array( $user->roles ) ) ? $user->roles : array();
+        }
+
+        return self::network_roles_of( $user );
+    }
+
+    /**
+     * Whether a policy of Vigilant treats this account as an administrator (PLAN 3.5)
+     *
+     * On a single site, and on a network not migrated yet, user_can() on this
+     * site, as always. On a migrated network, an administrator of any site of
+     * the network, or a super administrator.
+     *
+     * @since 3.1.0
+     *
+     * @param WP_User|int $user Account.
+     * @return bool
+     */
+    public static function is_policy_admin( $user ) {
+        if ( ! is_multisite() || ! self::network_config_active() ) {
+            return user_can( $user, 'administrator' );
+        }
+
+        return in_array( 'administrator', self::policy_roles_of( $user ), true );
+    }
+
+    /**
+     * Every role the account holds on any site of the network
+     *
+     * A super administrator counts as an administrator, also on the sites
+     * where it holds no role, the same as the union above.
+     *
+     * @since 3.1.0
+     *
+     * @param WP_User $user User.
+     * @return string[]
+     */
+    public static function network_roles_of( $user ) {
+        if ( empty( $user->ID ) ) {
+            return array();
+        }
+
+        if ( ! is_multisite() ) {
+            return ( isset( $user->roles ) && is_array( $user->roles ) ) ? $user->roles : array();
+        }
+
+        $roles = is_super_admin( $user->ID ) ? array( 'administrator' ) : array();
+
+        foreach ( get_blogs_of_user( $user->ID ) as $blog ) {
+            if ( empty( $blog->userblog_id ) ) {
+                continue;
+            }
+
+            $elsewhere = new WP_User( $user->ID );
+            $elsewhere->for_site( (int) $blog->userblog_id );
+
+            if ( isset( $elsewhere->roles ) && is_array( $elsewhere->roles ) ) {
+                $roles = array_merge( $roles, $elsewhere->roles );
+            }
+        }
+
+        return array_values( array_unique( $roles ) );
+    }
+
+    /**
      * Settings that only a network administrator may change on the main site
      *
      * @return array<string,string[]>
      */
     public static function get_main_site_file_settings() {
-        return array(
+        $settings = array(
             'modules'        => array( 'firewall', 'security_headers', 'wp_hardening', 'file_integrity' ),
             // trusted_proxies goes with trusted_proxy_header, and leaving it out
             // was a hole: the header decides which address the firewall of the
@@ -1287,6 +2568,40 @@ class Vigilante_Settings {
             'firewall'       => array( 'block_bad_bots', 'block_bad_query_strings', 'trusted_proxy_header', 'trusted_proxies', 'ip_whitelist', 'ua_whitelist' ),
             'file_integrity' => array( 'scan_critical_config' ),
         );
+
+        /*
+         * Where the login screen of the subsites can be closed (a network of
+         * subdirectories without VIGILANTE_SUBSITE_LOGIN_OPEN), the login
+         * address of the main site and its Login Security switch decide
+         * whether it is and where the whole network signs in
+         * (Vigilante_Login_Security::main_login_slug()). The closing does not
+         * wait for the migration, so on a network not migrated yet they need
+         * network rights too (L4 of the 3.1.0 sketches, decided on 21 Nov
+         * 2026). Where the subsites cannot be closed, before the migration,
+         * both only act on the main site, as in 3.0.x. Once migrated, this
+         * list decides nothing for them: the switch is a network setting, and
+         * may_write_site_key() asks network rights for the address on every
+         * network (first blind round), closed or not.
+         */
+        if ( class_exists( 'Vigilante_Login_Security' ) && '' === Vigilante_Login_Security::network_login_open_reason() ) {
+            $settings['modules'][]        = 'login_security';
+            $settings['login_security'][] = 'custom_login_url';
+        }
+
+        /*
+         * The login IP whitelist of the main site exempts an address from the
+         * failed login count, and on a network that count is the network's
+         * from the update on, migrated or not (Vigilante_Database::
+         * get_login_counter_table()), so before the migration too it takes
+         * network rights there. It has no field on any screen: it only travels
+         * in an import or a request made by hand (sixth blind round of 3.1.0;
+         * may_write_site_key() asks the same once migrated).
+         */
+        if ( is_multisite() ) {
+            $settings['login_security'][] = 'ip_whitelist';
+        }
+
+        return $settings;
     }
 
     /**
@@ -1301,7 +2616,10 @@ class Vigilante_Settings {
      * @return array<string,true|string[]>
      */
     public static function get_locked_file_settings() {
-        if ( self::can_write_shared_files() ) {
+        // On a migrated network every setting but the per-site ones is the
+        // network's, and store() is what refuses them to whoever may not write
+        // them: these lists decide nothing there (PLAN 3.1).
+        if ( self::can_write_shared_files() || self::network_config_active() ) {
             return array();
         }
 
@@ -1432,6 +2750,22 @@ class Vigilante_Settings {
     }
 
     /**
+     * Keep a lock taken with acquire_option_lock() from looking abandoned
+     *
+     * For a holder that works longer than the timeout, between its steps.
+     *
+     * @since 3.1.0
+     *
+     * @param string $name Option name of the lock.
+     */
+    public static function refresh_option_lock( $name ) {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- the lock row acquire_option_lock() inserted, dated again; never cached.
+        $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s", (string) time(), $name ) );
+    }
+
+    /**
      * Release a lock taken with acquire_option_lock()
      *
      * @since 2.11.8
@@ -1444,6 +2778,90 @@ class Vigilante_Settings {
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- removes the row acquire_option_lock() inserted.
         $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s", $name ) );
         wp_cache_delete( $name, 'options' );
+    }
+
+    /**
+     * Read a transient that the whole network shares (B146)
+     *
+     * On a single site it is the site's own transient, as always. On a network
+     * it is a site transient, because what it holds protects accounts and a
+     * login cookie that belong to the whole network: until 3.0.x an address
+     * punished by the rate limit on one site went on being served by every
+     * other one (reproduced on 19 Nov 2026, PLAN 4.4). Site transients are kept
+     * per network, so on an installation with several networks each one has
+     * its own.
+     *
+     * Without a persistent object cache, a site transient is two rows of
+     * wp_sitemeta (its expiry and its value), each its own query; both are read
+     * in one query first, so it costs what one site transient row would.
+     *
+     * @since 3.1.0
+     *
+     * @param string $key Transient name.
+     * @return mixed
+     */
+    public static function shared_transient_get( $key ) {
+        if ( ! is_multisite() ) {
+            return get_transient( $key );
+        }
+
+        if ( function_exists( 'wp_prime_network_option_caches' ) && ! wp_using_ext_object_cache() ) {
+            wp_prime_network_option_caches( get_current_network_id(), array( '_site_transient_timeout_' . $key, '_site_transient_' . $key ) );
+        }
+
+        return get_site_transient( $key );
+    }
+
+    /**
+     * Write a transient that the whole network shares
+     *
+     * @since 3.1.0
+     *
+     * @param string $key        Transient name.
+     * @param mixed  $value      Value.
+     * @param int    $expiration Seconds.
+     * @return bool
+     */
+    public static function shared_transient_set( $key, $value, $expiration ) {
+        return is_multisite() ? set_site_transient( $key, $value, $expiration ) : set_transient( $key, $value, $expiration );
+    }
+
+    /**
+     * Delete a transient that the whole network shares
+     *
+     * @since 3.1.0
+     *
+     * @param string $key Transient name.
+     * @return bool
+     */
+    public static function shared_transient_delete( $key ) {
+        return is_multisite() ? delete_site_transient( $key ) : delete_transient( $key );
+    }
+
+    /**
+     * Read a runtime option that the whole network shares (the site's own on a single site)
+     *
+     * @since 3.1.0
+     *
+     * @param string $name    Option name.
+     * @param mixed  $default Value when it does not exist.
+     * @return mixed
+     */
+    public static function shared_option_get( $name, $default = false ) {
+        return is_multisite() ? get_site_option( $name, $default ) : get_option( $name, $default );
+    }
+
+    /**
+     * Write a runtime option that the whole network shares, never autoloaded on a single site
+     *
+     * @since 3.1.0
+     *
+     * @param string $name  Option name.
+     * @param mixed  $value Value.
+     * @return bool
+     */
+    public static function shared_option_update( $name, $value ) {
+        return is_multisite() ? update_site_option( $name, $value ) : update_option( $name, $value, false );
     }
 
     /**
@@ -2047,7 +3465,7 @@ class Vigilante_Settings {
          * and is flagged on the Firewall tab and the Dashboard instead.
          */
         if ( isset( $validated['firewall'] ) && is_array( $validated['firewall'] ) ) {
-            $stored_all      = get_option( self::OPTION_NAME, array() );
+            $stored_all      = self::get_site_raw( array() );
             $stored_firewall = ( is_array( $stored_all ) && isset( $stored_all['firewall'] ) && is_array( $stored_all['firewall'] ) ) ? $stored_all['firewall'] : array();
             $dropped         = array();
 
