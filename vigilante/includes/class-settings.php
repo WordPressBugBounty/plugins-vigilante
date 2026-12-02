@@ -1546,7 +1546,8 @@ class Vigilante_Settings {
      * On a migrated network the network administrator can hide Vigilant from
      * the administrators of the sites (R4 of the 3.1.0 sketches): they do not
      * see its menu, its pages answer as without permission and so do its AJAX
-     * handlers, except the ones for the user's own authenticator app. Network
+     * handlers, except the ones for the user's own authenticator app and the
+     * one that closes the notice about their own password (3.1.1). Network
      * administrators keep seeing it on every site and manage the per-site
      * settings there.
      *

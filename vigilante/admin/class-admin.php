@@ -1110,7 +1110,8 @@ class Vigilante_Admin {
      * site does not see the menu, and the page itself already answers with the
      * message of WordPress because it is not registered for them (S7). This
      * covers the handlers, except the four of the user's own authenticator
-     * app, which the profile page uses.
+     * app, which the profile page uses, and closing the notice that their own
+     * password is about to expire, which they do see (3.1.1, B147).
      *
      * @since 3.1.0
      */
@@ -1136,7 +1137,7 @@ class Vigilante_Admin {
             return;
         }
 
-        if ( in_array( $action, array( 'vigilante_totp_get_setup', 'vigilante_totp_verify_setup', 'vigilante_totp_regenerate_backup', 'vigilante_totp_reconfigure' ), true ) ) {
+        if ( in_array( $action, array( 'vigilante_totp_get_setup', 'vigilante_totp_verify_setup', 'vigilante_totp_regenerate_backup', 'vigilante_totp_reconfigure', 'vigilante_dismiss_password_notice' ), true ) ) {
             return;
         }
 
@@ -2439,6 +2440,7 @@ class Vigilante_Admin {
                 'modifiedFiles'       => __( 'Modified Files', 'vigilante' ),
                 'modifiedDescription' => __( 'These files do not match the copy WordPress.org publishes for the installed version.', 'vigilante' ),
                 'extraFiles'          => __( 'Extra Files', 'vigilante' ),
+                'uncheckedTexts'      => Vigilante_File_Integrity::unchecked_texts(),
                 'extra'               => __( 'Extra', 'vigilante' ),
                 'ignored'             => __( 'Ignored', 'vigilante' ),
                 'extraDescription'    => __( 'Files that are not part of WordPress, or of the plugin or theme they sit in. Many are legitimate, and an injected file looks the same from here, so confirm where each one comes from.', 'vigilante' ),
@@ -10979,6 +10981,41 @@ class Vigilante_Admin {
     }
 
     /**
+     * Whether a finding is of an ignored file that the scan had no time to compare
+     *
+     * Its row has no checkbox and no Ignore button: they would accept the file
+     * as it is now, changed or not, without anybody having compared it. The
+     * list is asked as well as the mark of the scan, because the file can have
+     * stopped being ignored since.
+     *
+     * @since 3.1.1
+     *
+     * @param mixed    $item        Finding.
+     * @param string[] $ignored_now Files that are ignored now.
+     * @return bool
+     */
+    private function is_unchecked_ignore( $item, $ignored_now ) {
+        return is_array( $item ) && ! empty( $item['ignored_unchecked'] ) && in_array( (string) ( $item['file'] ?? '' ), $ignored_now, true );
+    }
+
+    /**
+     * Say what "Still ignored" means, where a list has any
+     *
+     * @since 3.1.1
+     *
+     * @param array    $items       Findings of one section of the last scan.
+     * @param string[] $ignored_now Files that are ignored now.
+     */
+    private function render_unchecked_help( $items, $ignored_now ) {
+        foreach ( (array) $items as $item ) {
+            if ( $this->is_unchecked_ignore( $item, $ignored_now ) ) {
+                echo '<p class="description">' . esc_html( Vigilante_File_Integrity::unchecked_texts()['help'] ) . '</p>';
+                return;
+            }
+        }
+    }
+
+    /**
      * Print what each kind of finding in a list usually is and what to do
      *
      * One line per kind actually present in the list, from the single source
@@ -11034,6 +11071,11 @@ class Vigilante_Admin {
         $vg_view       = Vigilante_File_Integrity::results_for_viewer( Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_results' ) );
         $last_results  = $vg_view['results'];
         $ignored_files = array_values( array_filter( (array) Vigilante_File_Integrity::stored_get( 'vigilante_ignored_files', array() ), array( 'Vigilante_File_Integrity', 'can_act_on_path' ) ) );
+
+        // The whole list, and not only what this user can act on: what is in
+        // it stays ignored whoever looks (3.1.1).
+        $vg_ignored_now     = array_map( 'strval', (array) Vigilante_File_Integrity::stored_get( 'vigilante_ignored_files', array() ) );
+        $vg_unchecked_texts = Vigilante_File_Integrity::unchecked_texts();
         // A scan that started and was stopped before saving (since 3.0.8).
         $vg_unfinished = Vigilante_File_Integrity::unfinished_scan();
 
@@ -11544,6 +11586,7 @@ class Vigilante_Admin {
                         <h3 style="color: #d63638;"><?php esc_html_e( 'Suspicious Files', 'vigilante' ); ?></h3>
                         <p class="description" style="color: #d63638;"><?php esc_html_e( '&#9888; Files that can run code where none is expected, or that contain code written the way malware hides itself. Real infections show up here, and so do harmless files that plugins generate. Check the path and the reason before acting.', 'vigilante' ); ?></p>
                         <?php $this->render_fi_guidance( $last_results['suspicious'] ); ?>
+                        <?php $this->render_unchecked_help( $last_results['suspicious'], $vg_ignored_now ); ?>
                         <div class="vigilante-fi-bulk-bar">
                             <button type="button" class="button vigilante-bulk-ignore" disabled><?php esc_html_e( 'Ignore selected', 'vigilante' ); ?></button>
                             <span class="vigilante-fi-bulk-count" aria-live="polite"></span>
@@ -11585,13 +11628,14 @@ class Vigilante_Admin {
                                         // A name a person can read, instead of the internal slug.
                                         $file_type = Vigilante_File_Integrity::finding_guidance( $file_type )['label'];
                                     }
+                                    $vg_unchecked = $this->is_unchecked_ignore( $item, $vg_ignored_now );
                                     ?>
                                     <tr>
-                                        <th scope="row" class="check-column"><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="<?php echo esc_attr( $file_path ); ?>"></th>
-                                        <td><code style="color: #d63638;"><?php echo esc_html( $file_path ); ?></code></td>
+                                        <th scope="row" class="check-column"><?php if ( ! $vg_unchecked ) : ?><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="<?php echo esc_attr( $file_path ); ?>"><?php endif; ?></th>
+                                        <td><code style="color: #d63638;"><?php echo esc_html( $file_path ); ?></code><?php if ( $vg_unchecked ) : ?><br><span class="description"><?php echo esc_html( $vg_unchecked_texts['note'] ); ?></span><?php endif; ?></td>
                                         <td><?php echo esc_html( $file_reason ); ?></td>
                                         <td><?php echo esc_html( $file_type ); ?></td>
-                                        <td><button type="button" class="button button-small vigilante-ignore-file" data-file="<?php echo esc_attr( $file_path ); ?>"><?php esc_html_e( 'Ignore', 'vigilante' ); ?></button></td>
+                                        <td><?php if ( $vg_unchecked ) : ?><?php echo esc_html( $vg_unchecked_texts['label'] ); ?><?php else : ?><button type="button" class="button button-small vigilante-ignore-file" data-file="<?php echo esc_attr( $file_path ); ?>"><?php esc_html_e( 'Ignore', 'vigilante' ); ?></button><?php endif; ?></td>
                                     </tr>
                                     <?php
                                 }
@@ -11606,6 +11650,7 @@ class Vigilante_Admin {
                         <h3 style="color: #b32d2e;"><?php esc_html_e( 'Extra Files', 'vigilante' ); ?></h3>
                         <p class="description"><?php esc_html_e( 'Files that are not part of WordPress, or of the plugin or theme they sit in. Many are legitimate, and an injected file looks the same from here, so confirm where each one comes from.', 'vigilante' ); ?></p>
                         <?php $this->render_fi_guidance( $last_results['extra'] ); ?>
+                        <?php $this->render_unchecked_help( $last_results['extra'], $vg_ignored_now ); ?>
                         <div class="vigilante-fi-bulk-bar">
                             <button type="button" class="button vigilante-bulk-ignore" disabled><?php esc_html_e( 'Ignore selected', 'vigilante' ); ?></button>
                             <span class="vigilante-fi-bulk-count" aria-live="polite"></span>
@@ -11633,13 +11678,14 @@ class Vigilante_Admin {
                                         // A name a person can read, instead of the internal slug.
                                         $file_type = Vigilante_File_Integrity::finding_guidance( $file_type )['label'];
                                     }
+                                    $vg_unchecked = $this->is_unchecked_ignore( $item, $vg_ignored_now );
                                     ?>
                                     <tr>
-                                        <th scope="row" class="check-column"><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="<?php echo esc_attr( $file_path ); ?>"></th>
-                                        <td><code style="color: #b32d2e;"><?php echo esc_html( $file_path ); ?></code></td>
+                                        <th scope="row" class="check-column"><?php if ( ! $vg_unchecked ) : ?><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="<?php echo esc_attr( $file_path ); ?>"><?php endif; ?></th>
+                                        <td><code style="color: #b32d2e;"><?php echo esc_html( $file_path ); ?></code><?php if ( $vg_unchecked ) : ?><br><span class="description"><?php echo esc_html( $vg_unchecked_texts['note'] ); ?></span><?php endif; ?></td>
                                         <td><?php echo esc_html( $file_reason ); ?></td>
                                         <td><?php echo esc_html( $file_type ); ?></td>
-                                        <td><button type="button" class="button button-small vigilante-ignore-file" data-file="<?php echo esc_attr( $file_path ); ?>"><?php esc_html_e( 'Ignore', 'vigilante' ); ?></button></td>
+                                        <td><?php if ( $vg_unchecked ) : ?><?php echo esc_html( $vg_unchecked_texts['label'] ); ?><?php else : ?><button type="button" class="button button-small vigilante-ignore-file" data-file="<?php echo esc_attr( $file_path ); ?>"><?php esc_html_e( 'Ignore', 'vigilante' ); ?></button><?php endif; ?></td>
                                     </tr>
                                     <?php
                                 }
@@ -11856,6 +11902,7 @@ class Vigilante_Admin {
                         <h3><?php esc_html_e( 'Modified Files', 'vigilante' ); ?></h3>
                         <p class="description"><?php esc_html_e( 'These files do not match the copy WordPress.org publishes for the installed version.', 'vigilante' ); ?></p>
                         <?php $this->render_fi_guidance( $regular_modified ); ?>
+                        <?php $this->render_unchecked_help( $regular_modified, $vg_ignored_now ); ?>
                         <div class="vigilante-fi-bulk-bar">
                             <button type="button" class="button vigilante-bulk-ignore" disabled><?php esc_html_e( 'Ignore selected', 'vigilante' ); ?></button>
                             <span class="vigilante-fi-bulk-count" aria-live="polite"></span>
@@ -11892,12 +11939,13 @@ class Vigilante_Admin {
                                         // A name a person can read, instead of the internal slug.
                                         $file_type = Vigilante_File_Integrity::finding_guidance( $file_type )['label'];
                                     }
+                                    $vg_unchecked = $this->is_unchecked_ignore( $item, $vg_ignored_now );
                                     ?>
                                     <tr>
-                                        <th scope="row" class="check-column"><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="<?php echo esc_attr( $file_path ); ?>"></th>
-                                        <td><code><?php echo esc_html( $file_path ); ?></code></td>
+                                        <th scope="row" class="check-column"><?php if ( ! $vg_unchecked ) : ?><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="<?php echo esc_attr( $file_path ); ?>"><?php endif; ?></th>
+                                        <td><code><?php echo esc_html( $file_path ); ?></code><?php if ( $vg_unchecked ) : ?><br><span class="description"><?php echo esc_html( $vg_unchecked_texts['note'] ); ?></span><?php endif; ?></td>
                                         <td><?php echo esc_html( $file_type ); ?></td>
-                                        <td><button type="button" class="button button-small vigilante-ignore-file" data-file="<?php echo esc_attr( $file_path ); ?>"><?php esc_html_e( 'Ignore', 'vigilante' ); ?></button></td>
+                                        <td><?php if ( $vg_unchecked ) : ?><?php echo esc_html( $vg_unchecked_texts['label'] ); ?><?php else : ?><button type="button" class="button button-small vigilante-ignore-file" data-file="<?php echo esc_attr( $file_path ); ?>"><?php esc_html_e( 'Ignore', 'vigilante' ); ?></button><?php endif; ?></td>
                                     </tr>
                                     <?php
                                 }
@@ -13612,8 +13660,7 @@ class Vigilante_Admin {
         }
 
         // Save new results
-        Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_scan', time() );
-        Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results );
+        Vigilante_File_Integrity::save_scan( $results );
 
         // On the main site the scan does compute the lines of wp-config.php and
         // .htaccess, for the network administrator. Somebody without network
@@ -13625,6 +13672,9 @@ class Vigilante_Admin {
                 }
             }
         }
+
+        // Only the next scan uses it, and it is stored above.
+        unset( $results['update_leftovers'] );
 
         wp_send_json_success( array(
             'message'      => __( 'Scan completed.', 'vigilante' ),
@@ -13714,7 +13764,7 @@ class Vigilante_Admin {
 
             if ( $found ) {
                 $results = array_merge( $results, $kept );
-                Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results );
+                Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results, false );
                 Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_scan', $scanned_at ? $scanned_at : time() );
             }
         }
@@ -13810,7 +13860,7 @@ class Vigilante_Admin {
                     );
                 }
             }
-            Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results );
+            Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results, false );
         }
 
         $this->log_ignore_list_change( 'ignored', array( $file ) );
@@ -13928,7 +13978,7 @@ class Vigilante_Admin {
                     );
                 }
             }
-            Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results );
+            Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $results, false );
         }
 
         $this->log_ignore_list_change( 'ignored', $files );

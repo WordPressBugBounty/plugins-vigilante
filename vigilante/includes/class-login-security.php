@@ -34,6 +34,14 @@ class Vigilante_Login_Security {
     const NOT_FOUND_EVENT = 'vigilante_capture_not_found';
 
     /**
+     * Header with which the pass over a network asks a site for its 404 page
+     * without starting the tasks that site has due
+     *
+     * @since 3.1.1
+     */
+    const NO_TASKS_HEADER = 'X-Vigilante-No-Tasks';
+
+    /**
      * Largest copy kept, in bytes: a 404 page is not this big, and the copy is
      * read on every blocked request
      *
@@ -49,6 +57,15 @@ class Vigilante_Login_Security {
      * @since 3.0.9
      */
     const NOT_FOUND_STATE = 'vigilante_hidden_404_state';
+
+    /**
+     * Whether the last request for the copy was answered with a 429
+     *
+     * @since 3.1.1
+     *
+     * @var bool
+     */
+    private static $capture_limited = false;
 
     /**
      * Settings instance
@@ -966,6 +983,8 @@ class Vigilante_Login_Security {
      * @return bool Whether a copy was taken.
      */
     public static function capture_not_found_copy() {
+        self::$capture_limited = false;
+
         $state            = get_option( self::NOT_FOUND_STATE );
         $state            = is_array( $state ) ? $state : array();
         $state['attempt'] = time();
@@ -979,6 +998,22 @@ class Vigilante_Login_Security {
         $token = 'zz' . strtolower( wp_generate_password( 14, false, false ) );
         $url   = home_url( '/' . $token . '/' );
 
+        // In the pass over a network (Vigilante_Network_Tasks) this request is
+        // a visit to the other site, and WordPress answers a visit by starting
+        // the tasks that site has due. With many sites, each one started its
+        // Security Check and its Site Health check, both of which ask the site
+        // itself, until every PHP process was waiting for another one and no
+        // page was served. With this header the other site starts nothing
+        // (init_subsite_closure()). It is not the doing_wp_cron argument of
+        // WordPress because themes and plugins print the address they are
+        // asked for, with more arguments behind it: taking it out of the page
+        // left links that told a blocked path from a page that is missing
+        // (B107, and the first blind review of 3.1.1).
+        $ask = array( 'User-Agent' => 'Vigilant-Security-Analyzer/1.0' );
+        if ( is_multisite() && ms_is_switched() ) {
+            $ask[ self::NO_TASKS_HEADER ] = '1';
+        }
+
         $response = wp_remote_get(
             $url,
             array(
@@ -986,11 +1021,11 @@ class Vigilante_Login_Security {
                 'redirection' => 0,
                 // What WordPress does when it asks itself (spawn_cron(), Site Health).
                 'sslverify'   => apply_filters( 'https_local_ssl_verify', false, $url ), // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- The filter of WordPress itself, applied as core applies it (wp-includes/cron.php:993).
-                'headers'     => array(
-                    'User-Agent' => 'Vigilant-Security-Analyzer/1.0',
-                ),
+                'headers'     => $ask,
             )
         );
+
+        self::$capture_limited = 429 === (int) wp_remote_retrieve_response_code( $response );
 
         if ( is_wp_error( $response ) || 404 !== (int) wp_remote_retrieve_response_code( $response ) ) {
             return false;
@@ -1045,6 +1080,21 @@ class Vigilante_Login_Security {
         update_option( self::NOT_FOUND_STATE, $state, false );
 
         return true;
+    }
+
+    /**
+     * Whether the last capture_not_found_copy() got a 429: too many requests
+     *
+     * The pass over a network asks every site from the same address, so the
+     * rate limit of Vigilant itself can be what answers. Asking the next site
+     * then only gets another 429 (see Vigilante_Network_Tasks::run()).
+     *
+     * @since 3.1.1
+     *
+     * @return bool
+     */
+    public static function capture_was_limited() {
+        return self::$capture_limited;
     }
 
     /**
@@ -1363,6 +1413,14 @@ class Vigilante_Login_Security {
         }
 
         add_action( 'login_init', array( __CLASS__, 'close_subsite_login' ), 0 );
+
+        // The pass over the network asks this site for its 404 page, and asks
+        // it not to start its tasks for that (capture_not_found_copy()). Only
+        // in this request, and it opens nothing: any visitor can already do
+        // the same with the doing_wp_cron argument of WordPress.
+        if ( isset( $_SERVER[ 'HTTP_' . strtoupper( str_replace( '-', '_', self::NO_TASKS_HEADER ) ) ] ) && ! wp_doing_cron() ) {
+            add_filter( 'pre_get_ready_cron_jobs', '__return_empty_array', PHP_INT_MAX );
+        }
 
         // A closed site serves the copy of its 404 page as a site with a
         // custom login URL does, so it keeps it fresh the same way, also with

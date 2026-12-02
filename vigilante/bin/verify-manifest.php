@@ -297,7 +297,11 @@ try {
 	exit( 2 );
 }
 foreach ( $vigilante_iterator as $vigilante_file ) {
-	$vigilante_relative = str_replace( '\\', '/', substr( $vigilante_file->getPathname(), strlen( $vigilante_root ) + 1 ) );
+	// Only on Windows does a backslash separate folders: anywhere else it is part of the name of a file.
+	$vigilante_relative = substr( $vigilante_file->getPathname(), strlen( $vigilante_root ) + 1 );
+	if ( '\\' === DIRECTORY_SEPARATOR ) {
+		$vigilante_relative = str_replace( '\\', '/', $vigilante_relative );
+	}
 	$vigilante_is_link  = $vigilante_file->isLink();
 	if ( ! $vigilante_is_link && $vigilante_file->isDir() ) {
 		// On Windows is_executable() of a folder is always false: only readability counts there.

@@ -219,6 +219,7 @@ class Vigilante_User_Security {
         if ( ! empty( $password_expiration['enabled'] ) ) {
             add_action( 'wp_login', array( $this, 'check_password_expiration' ), 10, 2 );
             add_action( 'admin_notices', array( $this, 'show_password_expiration_notice' ) );
+            add_action( 'wp_ajax_vigilante_dismiss_password_notice', array( $this, 'ajax_dismiss_password_notice' ) );
             add_action( 'admin_init', array( $this, 'force_password_change_redirect' ) );
             // Enforcement beyond wp-admin: REST and the front end, so an expired
             // password cannot keep operating outside the redirect (2.11.9).
@@ -2465,6 +2466,44 @@ class Vigilante_User_Security {
     }
 
     /**
+     * User meta with the day the password expiration notice was closed
+     *
+     * For each site: on a network that does not work as one, each site has its
+     * own days. uninstall.php deletes every user meta that starts like this one.
+     *
+     * @since 3.1.1
+     *
+     * @return string
+     */
+    private static function password_notice_key() {
+        return 'vigilante_password_notice_closed_' . get_current_blog_id();
+    }
+
+    /**
+     * Close the password expiration notice until tomorrow, for the current user
+     *
+     * Whoever sees it can close it, and not only administrators: the rules
+     * apply to editors from the factory (B147). 'read' is what wp-admin asks
+     * for, where the notice is. It only writes the current day on the account
+     * that asks, and nothing of the request.
+     *
+     * @since 3.1.1
+     */
+    public function ajax_dismiss_password_notice() {
+        check_ajax_referer( 'vigilante_dismiss_password_notice', 'nonce' );
+
+        $user_id = get_current_user_id();
+
+        if ( ! current_user_can( 'read' ) || ! $this->is_password_expiration_applicable( $user_id ) ) {
+            wp_send_json_error( null, 403 );
+        }
+
+        update_user_meta( $user_id, self::password_notice_key(), wp_date( 'Y-m-d' ) );
+
+        wp_send_json_success();
+    }
+
+    /**
      * Show password expiration warning notice
      */
     public function show_password_expiration_notice() {
@@ -2533,8 +2572,15 @@ class Vigilante_User_Security {
         $warning_days = absint( $settings['warning_days'] ?? 14 );
 
         if ( $warning_days > 0 && $days_left >= 0 && $days_left <= $warning_days ) {
+            // Closed until tomorrow (3.1.1, B147). The last day it stays: the
+            // next thing the user sees is the forced change.
+            $last_day = $days_left < 1;
+
+            if ( ! $last_day && wp_date( 'Y-m-d' ) === get_user_meta( $user_id, self::password_notice_key(), true ) ) {
+                return;
+            }
             ?>
-            <div class="notice notice-warning is-dismissible">
+            <div class="notice notice-warning<?php echo $last_day ? '' : ' is-dismissible'; ?>" data-vigilante-notice="password_expiration">
                 <p>
                     <?php
                     if ( $days_left < 1 ) {
@@ -2559,6 +2605,36 @@ class Vigilante_User_Security {
                     ?>
                 </p>
             </div>
+            <?php
+
+            if ( $last_day ) {
+                return;
+            }
+            ?>
+            <script>
+            ( function () {
+                var notice = document.querySelector( '.notice[data-vigilante-notice="password_expiration"]' );
+                if ( ! notice ) {
+                    return;
+                }
+                // WordPress adds the button after the page loads, so the click is read on the notice.
+                notice.addEventListener( 'click', function ( e ) {
+                    if ( ! e.target || ! e.target.classList.contains( 'notice-dismiss' ) ) {
+                        return;
+                    }
+                    var data = new FormData();
+                    data.append( 'action', 'vigilante_dismiss_password_notice' );
+                    data.append( 'nonce', '<?php echo esc_js( wp_create_nonce( 'vigilante_dismiss_password_notice' ) ); ?>' );
+                    if ( navigator.sendBeacon ) {
+                        navigator.sendBeacon( ajaxurl, data );
+                    } else {
+                        var xhr = new XMLHttpRequest();
+                        xhr.open( 'POST', ajaxurl, true );
+                        xhr.send( data );
+                    }
+                } );
+            } )();
+            </script>
             <?php
         }
     }

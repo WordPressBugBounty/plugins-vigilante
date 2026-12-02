@@ -198,6 +198,22 @@ class Vigilante_SA_Category_Internal {
      */
     public static function php_security_fixes() {
         return array(
+            // Only the critical flaws that all four branches had, as the list
+            // is one for them all: CVE-2026-129182 and CVE-2026-129474 are of
+            // 8.5 alone, and CVE-2026-129481 does not affect 8.2. Each one
+            // needs something of the server or of the site (3.1.1).
+            array(
+                'name'  => __( 'the PHP security release of November 2026', 'vigilante' ),
+                'cves'  => array( 'CVE-2026-129289', 'CVE-2026-126714', 'CVE-2026-115560', 'CVE-2026-129496' ),
+                'date'  => '2026-11-19',
+                'what'  => __( 'critical flaws that, depending on how the server and the site are set up, can let an attacker run code on the server', 'vigilante' ),
+                'fixed' => array(
+                    '8.2' => '8.2.36',
+                    '8.3' => '8.3.37',
+                    '8.4' => '8.4.28',
+                    '8.5' => '8.5.13',
+                ),
+            ),
             array(
                 'name'  => 'PHP2Shell',
                 'cves'  => array( 'CVE-2026-109618', 'CVE-2026-109619' ),
@@ -227,6 +243,8 @@ class Vigilante_SA_Category_Internal {
      *                                or 'no_fix', a branch that did not get one of them.
      *     @type string     $required For 'behind', the first release of the branch with every fix.
      *     @type array|null $advisory The newest entry it lacks, or the newest entry when it lacks none.
+     *     @type array[]    $missing  Every entry it lacks, newest first (since 3.1.1). With only the newest one
+     *                                named, a release that also lacked an older and worse one would not say so.
      * }
      */
     public static function php_fix_status( $major, $minor, $release, $fixes ) {
@@ -236,9 +254,9 @@ class Vigilante_SA_Category_Internal {
             'state'    => 'fixed',
             'required' => '',
             'advisory' => null,
+            'missing'  => array(),
         );
         $newest  = null;
-        $missing = null;
 
         foreach ( (array) $fixes as $advisory ) {
             $fixed = ( isset( $advisory['fixed'] ) && is_array( $advisory['fixed'] ) ) ? $advisory['fixed'] : array();
@@ -269,14 +287,36 @@ class Vigilante_SA_Category_Internal {
                 $status['state'] = 'no_fix';
             }
 
-            if ( null === $missing ) {
-                $missing = $advisory;
-            }
+            $status['missing'][] = $advisory;
         }
 
-        $status['advisory'] = ( 'fixed' === $status['state'] ) ? $newest : $missing;
+        $status['advisory'] = $status['missing'] ? $status['missing'][0] : $newest;
 
         return $status;
+    }
+
+    /**
+     * Security releases in one line: name, CVE identifiers and what the flaws allow
+     *
+     * @since 3.1.1
+     *
+     * @param array[] $advisories Entries of php_security_fixes().
+     * @return string
+     */
+    private static function php_fixes_list( $advisories ) {
+        $items = array();
+
+        foreach ( $advisories as $advisory ) {
+            $items[] = sprintf(
+                /* translators: 1: name of the security release like PHP2Shell, 2: CVE identifiers, 3: what the flaws allow, like "critical flaws that let anyone run code on the server" */
+                __( '%1$s (%2$s), %3$s', 'vigilante' ),
+                (string) $advisory['name'],
+                implode( ', ', (array) $advisory['cves'] ),
+                (string) $advisory['what']
+            );
+        }
+
+        return implode( '; ', $items );
     }
 
     /**
@@ -304,7 +344,8 @@ class Vigilante_SA_Category_Internal {
     public static function php_fixes_result( $major, $minor, $release, $extra ) {
         $branch  = (int) $major . '.' . (int) $minor;
         $version = $branch . '.' . (int) $release . (string) $extra;
-        $status  = self::php_fix_status( $major, $minor, $release, self::php_security_fixes() );
+        $fixes   = self::php_security_fixes();
+        $status  = self::php_fix_status( $major, $minor, $release, $fixes );
         $item    = $status['advisory'];
 
         $args = array(
@@ -335,6 +376,31 @@ class Vigilante_SA_Category_Internal {
         $test_release = (bool) preg_match( '/^-?(dev|alpha|beta|rc)/i', (string) $extra );
         $marked       = '' !== (string) $extra && ! $test_release;
 
+        // The row is about the newest release this PHP lacks, the one that
+        // needs the highest version, and the others it lacks go after it
+        // (3.1.1). A test release can lack any of them, also those whose
+        // number is below its own: a fix can arrive in any test release or
+        // only in the stable one.
+        $others = array_slice( $status['missing'], 1 );
+        if ( $test_release && 'no_fix' !== $status['state'] ) {
+            $others = array();
+            foreach ( $fixes as $fix ) {
+                if ( $fix !== $item ) {
+                    $others[] = $fix;
+                }
+            }
+        }
+
+        $also_missing  = '';
+        $also_in_doubt = '';
+        if ( $others ) {
+            $list = self::php_fixes_list( $others );
+            /* translators: %s: list of security releases of PHP, each with its CVE identifiers and what the flaws allow */
+            $also_missing = ' ' . sprintf( __( 'Also missing: %s.', 'vigilante' ), $list );
+            /* translators: %s: list of security releases of PHP, each with its CVE identifiers and what the flaws allow */
+            $also_in_doubt = ' ' . sprintf( __( 'The same doubt applies to: %s.', 'vigilante' ), $list );
+        }
+
         // Some distributions keep fixing a branch after PHP stops: Ubuntu
         // 22.04 ships 8.1 with its own mark (8.1.2-1ubuntu2.23), and saying
         // that it lacks the fix was not known to be true (first blind review
@@ -348,7 +414,7 @@ class Vigilante_SA_Category_Internal {
                 $name,
                 $cves,
                 $what
-            );
+            ) . $also_in_doubt;
             return Vigilante_SA_Check_Result::warn( $args );
         }
 
@@ -360,7 +426,7 @@ class Vigilante_SA_Category_Internal {
                 $name,
                 $cves,
                 $what
-            );
+            ) . $also_missing;
             return Vigilante_SA_Check_Result::fail( $args );
         }
 
@@ -373,7 +439,7 @@ class Vigilante_SA_Category_Internal {
                 $name,
                 $cves,
                 $what
-            );
+            ) . $also_in_doubt;
             return Vigilante_SA_Check_Result::warn( $args );
         }
 
@@ -386,7 +452,7 @@ class Vigilante_SA_Category_Internal {
                 $name,
                 $cves,
                 $what
-            );
+            ) . $also_in_doubt;
             return Vigilante_SA_Check_Result::warn( $args );
         }
 
@@ -399,17 +465,16 @@ class Vigilante_SA_Category_Internal {
                 $name,
                 $cves,
                 $what
-            );
+            ) . $also_missing;
             return Vigilante_SA_Check_Result::fail( $args );
         }
 
         $args['detail'] = sprintf(
-            /* translators: 1: PHP version, 2: name of the security release like PHP2Shell, 3: CVE identifiers, 4: month and year of that release */
-            __( 'PHP %1$s has the fixes of %2$s (%3$s), the last critical security release of PHP that this version of Vigilant knows about (%4$s).', 'vigilante' ),
+            /* translators: 1: PHP version, 2: month and year of the latest security release, 3: its CVE identifiers */
+            __( 'PHP %1$s has the fixes of all the critical security releases of PHP that this version of Vigilant knows about. The latest is from %2$s (%3$s).', 'vigilante' ),
             $version,
-            $name,
-            $cves,
-            wp_date( 'F Y', (int) strtotime( $item['date'] . ' 12:00:00 UTC' ) )
+            wp_date( 'F Y', (int) strtotime( $item['date'] . ' 12:00:00 UTC' ) ),
+            $cves
         );
         return Vigilante_SA_Check_Result::pass( $args );
     }

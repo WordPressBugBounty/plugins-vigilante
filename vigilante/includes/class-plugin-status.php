@@ -167,9 +167,13 @@ class Vigilante_Plugin_Status {
      *                             folds closed plugins into its own digest
      *                             email so the user doesn't get two emails for
      *                             the same finding.
+     * @param int  $reuse_for      Seconds during which the last valid answer
+     *                             of WordPress.org about a plugin is kept and
+     *                             not asked for again, also with $force_fresh.
+     *                             0 to ask about all of them (since 3.1.1).
      * @return array Current state map after the sweep (slug => entry).
      */
-    public function check_all_plugins( $force_fresh = false, $suppress_email = false ) {
+    public function check_all_plugins( $force_fresh = false, $suppress_email = false, $reuse_for = 0 ) {
         $this->sweep_started_at = microtime( true );
 
         if ( ! function_exists( 'get_plugins' ) ) {
@@ -180,8 +184,16 @@ class Vigilante_Plugin_Status {
         $state   = $this->get_state();
 
         // Build a set of currently-installed slugs so we can prune state for
-        // plugins that were uninstalled since the last sweep.
+        // plugins that were uninstalled since the last sweep. Before the sweep
+        // and not along with it: until 3.1.1 a sweep that ran out of time had
+        // only seen part of them, and the state of the rest was pruned as if
+        // they had been uninstalled, with their place on the ignored list. A
+        // plugin removed from WordPress.org afterwards was then taken for one
+        // that had never been there, with no alert.
         $installed_slugs = array();
+        foreach ( array_keys( $plugins ) as $plugin_file ) {
+            $installed_slugs[ dirname( $plugin_file ) ] = true;
+        }
 
         foreach ( $plugins as $plugin_file => $plugin_data ) {
             $slug = dirname( $plugin_file );
@@ -191,7 +203,12 @@ class Vigilante_Plugin_Status {
                 continue;
             }
 
-            $installed_slugs[ $slug ] = true;
+            $previous = isset( $state[ $slug ] ) ? $state[ $slug ] : null;
+
+            // Before the budget: keeping an answer takes no time.
+            if ( $this->can_reuse_answer( $previous, $plugin_data, $reuse_for ) ) {
+                continue;
+            }
 
             // Honour the time budget. Plugins not reached in this run keep
             // their previous state and will be evaluated in the next cron.
@@ -199,11 +216,10 @@ class Vigilante_Plugin_Status {
                 break;
             }
 
-            $previous = isset( $state[ $slug ] ) ? $state[ $slug ] : null;
             $signal   = $this->check_plugin_status( $slug, $force_fresh );
 
             if ( null === $signal ) {
-                // Transient error; preserve previous entry, just bump last_checked.
+                // No valid answer; preserve previous entry, just bump last_checked.
                 if ( null !== $previous ) {
                     $previous['last_checked'] = time();
                     $state[ $slug ]           = $previous;
@@ -250,6 +266,32 @@ class Vigilante_Plugin_Status {
     }
 
     /**
+     * Whether the last answer about a plugin is recent enough not to ask again
+     *
+     * By the date of the last valid answer. The other two dates do not say so:
+     * 'last_checked' also moves when the request fails, and LAST_CHECK_OPTION
+     * when the sweep runs out of time. Another installed version is asked
+     * about again, because what is known was about the previous one.
+     *
+     * @since 3.1.1
+     *
+     * @param array|null $previous    Stored entry, if there is one.
+     * @param array      $plugin_data WP plugin header data.
+     * @param int        $reuse_for   Seconds an answer is kept.
+     * @return bool
+     */
+    private function can_reuse_answer( $previous, $plugin_data, $reuse_for ) {
+        if ( $reuse_for <= 0 || ! is_array( $previous ) || empty( $previous['state'] ) || empty( $previous['answered'] ) ) {
+            return false;
+        }
+
+        $age     = time() - (int) $previous['answered'];
+        $version = isset( $plugin_data['Version'] ) ? (string) $plugin_data['Version'] : '';
+
+        return $age >= 0 && $age < $reuse_for && isset( $previous['version'] ) && (string) $previous['version'] === $version;
+    }
+
+    /**
      * Query the wp.org plugin information API for a single slug.
      *
      * @param string $slug        Plugin folder slug.
@@ -260,8 +302,10 @@ class Vigilante_Plugin_Status {
      *                    - closed_date:      string (only when status=closed)
      *                    - closed_reason:    string (only when status=closed)
      *                    - closed_reason_text: string (only when status=closed)
-     *                    Returns null when the call failed transiently
-     *                    (timeout / 5xx). The caller preserves prior state.
+     *                    - answered:         int, when WordPress.org said so (since 3.1.1)
+     *                    Returns null when there was no answer of the API: the
+     *                    request failed, or what came back is not one of its
+     *                    answers. The caller preserves prior state.
      */
     public function check_plugin_status( $slug, $force_fresh = false ) {
         $cache_key = 'vigilante_plugin_status_' . md5( $slug );
@@ -291,23 +335,24 @@ class Vigilante_Plugin_Status {
             return null;
         }
 
-        $code = wp_remote_retrieve_response_code( $response );
+        $code = (int) wp_remote_retrieve_response_code( $response );
         $body = wp_remote_retrieve_body( $response );
+        $data = ( '' !== $body ) ? json_decode( $body, true ) : null;
 
-        // Only real server errors are transient. Note: the 1.0 endpoint serves
-        // closed plugins with HTTP 404 but a valid JSON body that still carries
-        // closed_date and closed:true — so we must parse the body first instead
-        // of short-circuiting on the status code.
-        if ( $code >= 500 ) {
+        // The API always answers with JSON: 200 for an open plugin, and 404
+        // for a closed one (with closed_date and closed:true) and for one that
+        // is not there (checked on 1 Dec 2026). Anything else says nothing
+        // about the plugin, so it is a failed request. Until 3.1.1 only the
+        // 5xx were: a 429, or the page of whatever stands in the way, was read
+        // as "not found", and a plugin that was still open became "removed", a
+        // critical finding.
+        if ( ! in_array( $code, array( 200, 404 ), true ) || ! is_array( $data ) || empty( $data ) ) {
             return null;
         }
 
         $signal = null;
-        $data   = ( '' !== $body ) ? json_decode( $body, true ) : null;
 
-        if ( ! is_array( $data ) || empty( $data ) ) {
-            $signal = array( 'status' => 'not_found' );
-        } elseif ( ! empty( $data['closed'] ) || ! empty( $data['closed_date'] ) ) {
+        if ( ! empty( $data['closed'] ) || ! empty( $data['closed_date'] ) ) {
             // Confirmed closed: wp.org explicitly flagged it. The wp.org 1.0
             // payload uses `reason` / `reason_text` (often `false` when the
             // takedown reason is not public) and `description` for the human
@@ -338,8 +383,13 @@ class Vigilante_Plugin_Status {
         } elseif ( ! empty( $data['name'] ) || ! empty( $data['version'] ) || ! empty( $data['slug'] ) ) {
             $signal = array( 'status' => 'open' );
         } else {
-            $signal = array( 'status' => 'not_found' );
+            // JSON, but none of the answers of the API.
+            return null;
         }
+
+        // Kept with the cached answer, so reading it from the cache does not
+        // make it newer.
+        $signal['answered'] = time();
 
         set_transient( $cache_key, $signal, self::TRANSIENT_TTL );
         return $signal;
@@ -401,6 +451,12 @@ class Vigilante_Plugin_Status {
             'version'      => $version,
             'last_checked' => $now,
         );
+
+        // Not carried over from the previous entry: what it says is about this
+        // answer (see can_reuse_answer()).
+        if ( ! empty( $signal['answered'] ) ) {
+            $entry['answered'] = (int) $signal['answered'];
+        }
 
         // Preserve fields that should survive across runs.
         if ( ! empty( $previous['first_detected'] ) ) {

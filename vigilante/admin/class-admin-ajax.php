@@ -129,7 +129,7 @@ trait Vigilante_Admin_Ajax {
                         }
                     )
                 );
-                Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $last_results );
+                Vigilante_File_Integrity::stored_update( 'vigilante_last_integrity_results', $last_results, false );
             }
 
             wp_send_json_success( array(

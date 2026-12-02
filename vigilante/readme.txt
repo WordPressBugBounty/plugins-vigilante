@@ -4,7 +4,7 @@ Tags: security, firewall, 2fa, malware, scanner
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.1.0
+Stable tag: 3.1.1
 License: GPL v2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -575,6 +575,26 @@ Tokens, hashes and wallet addresses almost always pass: the rule only blocks a `
 
 == Changelog ==
 
+= 3.1.1 =
+Faster file scans, lighter maintenance on large networks, and the PHP security release of November 2026 in Security Check. Fixes scan results that were not stored.
+
+* New: File Integrity reports the PHP files that updates leave in their folders, when two scans in a row find them.
+* New: Security Check includes the PHP security release of November 2026 and PHP 8.6, and lists every critical release that is missing.
+* New: on a network, the activity log shows the 404 page copies and weekly Security Checks that had to be skipped.
+* Improved: plugin checksums from WordPress.org are kept for 4 to 7 days, and requested again before a change is reported.
+* Improved: scheduled scans can reuse the status of plugins on WordPress.org for up to 12 hours.
+* Improved: scan results are no longer loaded on every page.
+* Improved: ignored files are checked within a time limit, smallest first. Those not checked are shown as Still ignored.
+* Improved: on a network, weekly Security Checks run one at a time.
+* Improved: on a network, the 404 page copies are renewed in batches and no longer start the tasks of each subsite. Subsites with no visits depend on their own cron again.
+* Improved: rate limiting writes less to the database.
+* Fix: on a network, the main site maintenance, or several Security Checks at once, could leave every site waiting.
+* Fix: an invalid answer from WordPress.org could show an open plugin as removed. A check cut short lost the status of the plugins it had not reached, and whether they were ignored.
+* Fix: some characters in a file name, such as emojis in old databases, kept the scan results from being stored, but the scan date still changed.
+* Fix: File Integrity and self-protection could overlook files with certain names.
+* Fix: checking a very large ignored file could stop the scan.
+* Fix: the notice that your password is about to expire came back on the next screen. Closing it now hides it until the next day, except on the last day.
+
 = 3.1.0 =
 One configuration for the whole network on multisite, set in Network Admin, with each site keeping its own lists and login address. The first network admin screen after updating migrates the settings. Single sites work as before.
 
@@ -607,8 +627,8 @@ For older changelog entries, please check the [changelog.txt](https://plugins.sv
 
 == Upgrade Notice ==
 
-= 3.1.0 =
-One configuration for the whole network on multisite, set in Network Admin, with each site keeping its own lists and login address. The first network admin screen after updating migrates the settings. Single sites work as before.
+= 3.1.1 =
+Faster file scans, lighter maintenance on large networks, and the PHP security release of November 2026 in Security Check. Fixes scan results that were not stored.
 
 == Support ==
 

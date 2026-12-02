@@ -3,7 +3,7 @@
  * Plugin Name: Vigilant - 100% Free Security Suite: Firewall, 2FA, Login, Headers, Scanner…
  * Plugin URI: https://servicios.ayudawp.com
  * Description: Complete security solution for WordPress. Firewall, 2FA, security headers, login protection, file integrity monitoring, activity logging and more.
- * Version: 3.1.0
+ * Version: 3.1.1
  * Author: Fernando Tellado
  * Author URI: https://ayudawp.com
  * Text Domain: vigilante
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Plugin constants
  */
-define( 'VIGILANTE_VERSION', '3.1.0' );
+define( 'VIGILANTE_VERSION', '3.1.1' );
 define( 'VIGILANTE_PLUGIN_FILE', __FILE__ );
 define( 'VIGILANTE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'VIGILANTE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -306,6 +306,9 @@ final class Vigilante_Main {
         $this->database     = new Vigilante_Database();
         $this->settings     = new Vigilante_Settings();
         $this->activity_log = new Vigilante_Activity_Log( $this->settings, $this->database );
+
+        // The pass over a network writes in this one (3.1.1).
+        Vigilante_Network_Tasks::set_activity_log( $this->activity_log );
 
         // Auto-create/update tables when DB version is outdated (handles file-only updates)
         if ( $this->database->needs_update() ) {
@@ -1070,8 +1073,10 @@ final class Vigilante_Main {
  *
  * Resolves the shared Vigilante_Security_Analyzer (lazily; no cost when the
  * cron is not firing) and lets it run the scan + regression email logic.
+ *
+ * @param int $attempt 0 for the weekly event, or the number of a retry on a network (since 3.1.1).
  */
-function vigilante_run_analyzer_cron() {
+function vigilante_run_analyzer_cron( $attempt = 0 ) {
     if ( ! class_exists( 'Vigilante_Security_Analyzer' ) ) {
         require_once VIGILANTE_INCLUDES_DIR . 'class-security-analyzer.php';
     }
@@ -1087,7 +1092,7 @@ function vigilante_run_analyzer_cron() {
     }
 
     $analyzer = new Vigilante_Security_Analyzer( $settings, $activity_log );
-    $analyzer->cron_weekly_scan();
+    $analyzer->cron_weekly_scan( (int) $attempt );
 }
 
 /**

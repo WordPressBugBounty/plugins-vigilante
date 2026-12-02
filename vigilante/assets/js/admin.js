@@ -1433,7 +1433,17 @@
                 html += '</div>';
             }
             html += '<div class="vigilante-scan-stat">';
-            var computedTotal = (results.ok || 0) + results.modified.length + results.suspicious.length + results.extra.length + (ignoredCount || 0);
+            // An ignored file there was no time to compare is in its list and
+            // in the count of the ignored ones: it counts once.
+            var uncheckedFiles = {};
+            [results.modified, results.suspicious, results.extra].forEach(function(list) {
+                list.forEach(function(file) {
+                    if (file && file.ignored_unchecked) {
+                        uncheckedFiles[file.file] = true;
+                    }
+                });
+            });
+            var computedTotal = (results.ok || 0) + results.modified.length + results.suspicious.length + results.extra.length + (ignoredCount || 0) - Object.keys(uncheckedFiles).length;
             html += '<span class="vigilante-stat-number">' + computedTotal + '</span>';
             html += '<span class="vigilante-stat-label">' + strings.totalScanned + '</span>';
             html += '</div>';
@@ -1445,11 +1455,30 @@
                 + '</div>';
             var selectAllCell = '<td class="manage-column column-cb check-column"><input type="checkbox" class="vigilante-fi-cb-all" autocomplete="off" aria-label="' + (strings.selectAll || 'Select all') + '"></td>';
 
+            // No checkbox and no Ignore button on the row of an ignored file that
+            // the scan had no time to compare: they would accept the file as it
+            // is now, changed or not. The same rows as the PHP screen
+            // (Vigilante_Admin::is_unchecked_ignore()).
+            var unchecked = strings.uncheckedTexts || {};
+            var checkCell = function(file) {
+                return '<th scope="row" class="check-column">' + (file.ignored_unchecked ? '' : '<input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="' + esc(file.file) + '">') + '</th>';
+            };
+            var actionCell = function(file) {
+                return '<td>' + (file.ignored_unchecked ? esc(unchecked.label || '') : '<button type="button" class="button button-small vigilante-ignore-file" data-file="' + esc(file.file) + '">' + (strings.ignore || 'Ignore') + '</button>') + '</td>';
+            };
+            var uncheckedNote = function(file) {
+                return file.ignored_unchecked ? '<br><span class="description">' + esc(unchecked.note || '') + '</span>' : '';
+            };
+            var uncheckedHelp = function(list) {
+                return list.some(function(file) { return file && file.ignored_unchecked; }) ? '<p class="description">' + esc(unchecked.help || '') + '</p>' : '';
+            };
+
             // Suspicious files table
             if (results.suspicious.length > 0) {
                 html += '<div class="vigilante-file-list vigilante-suspicious-files vigilante-paginated-section" data-bulk-mode="ignore">';
                 html += '<h3 style="color: #d63638;">' + strings.suspiciousFiles + '</h3>';
                 html += '<p class="description" style="color: #d63638;">' + strings.suspiciousWarning + '</p>';
+                html += uncheckedHelp(results.suspicious);
                 html += bulkBar;
                 html += '<div class="vigilante-fi-pagination-wrap"></div>';
                 html += '<table class="wp-list-table widefat fixed striped vigilante-fi-paginated">';
@@ -1457,11 +1486,11 @@
                 html += '<tbody>';
                 results.suspicious.forEach(function(file) {
                     html += '<tr>';
-                    html += '<th scope="row" class="check-column"><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="' + esc(file.file) + '"></th>';
-                    html += '<td><code style="color: #d63638;">' + esc(file.file) + '</code></td>';
+                    html += checkCell(file);
+                    html += '<td><code style="color: #d63638;">' + esc(file.file) + '</code>' + uncheckedNote(file) + '</td>';
                     html += '<td>' + esc(file.reason || strings.unknown) + '</td>';
                     html += '<td>' + esc(file.type === 'vigilante_self' ? (strings.selfType || 'Vigilant (self)') : (file.type || strings.unknown)) + '</td>';
-                    html += '<td><button type="button" class="button button-small vigilante-ignore-file" data-file="' + esc(file.file) + '">' + (strings.ignore || 'Ignore') + '</button></td>';
+                    html += actionCell(file);
                     html += '</tr>';
                 });
                 html += '</tbody></table>';
@@ -1473,6 +1502,7 @@
                 html += '<div class="vigilante-file-list vigilante-extra-files vigilante-paginated-section" data-bulk-mode="ignore">';
                 html += '<h3 style="color: #b32d2e;">' + (strings.extraFiles || 'Extra Files') + '</h3>';
                 html += '<p class="description">' + (strings.extraDescription || 'PHP files not in original distribution.') + '</p>';
+                html += uncheckedHelp(results.extra);
                 html += bulkBar;
                 html += '<div class="vigilante-fi-pagination-wrap"></div>';
                 html += '<table class="wp-list-table widefat fixed striped vigilante-fi-paginated">';
@@ -1480,11 +1510,11 @@
                 html += '<tbody>';
                 results.extra.forEach(function(file) {
                     html += '<tr>';
-                    html += '<th scope="row" class="check-column"><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="' + esc(file.file) + '"></th>';
-                    html += '<td><code style="color: #b32d2e;">' + esc(file.file) + '</code></td>';
+                    html += checkCell(file);
+                    html += '<td><code style="color: #b32d2e;">' + esc(file.file) + '</code>' + uncheckedNote(file) + '</td>';
                     html += '<td>' + esc(file.reason || strings.unknown) + '</td>';
                     html += '<td>' + esc(file.type === 'vigilante_self' ? (strings.selfType || 'Vigilant (self)') : (file.type || strings.unknown)) + '</td>';
-                    html += '<td><button type="button" class="button button-small vigilante-ignore-file" data-file="' + esc(file.file) + '">' + (strings.ignore || 'Ignore') + '</button></td>';
+                    html += actionCell(file);
                     html += '</tr>';
                 });
                 html += '</tbody></table>';
@@ -1605,6 +1635,7 @@
                 html += '<div class="vigilante-file-list vigilante-paginated-section" data-bulk-mode="ignore">';
                 html += '<h3>' + strings.modifiedFiles + '</h3>';
                 html += '<p class="description">' + strings.modifiedDescription + '</p>';
+                html += uncheckedHelp(regularModified);
                 html += bulkBar;
                 html += '<div class="vigilante-fi-pagination-wrap"></div>';
                 html += '<table class="wp-list-table widefat fixed striped vigilante-fi-paginated">';
@@ -1612,10 +1643,10 @@
                 html += '<tbody>';
                 regularModified.forEach(function(file) {
                     html += '<tr>';
-                    html += '<th scope="row" class="check-column"><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="' + esc(file.file) + '"></th>';
-                    html += '<td><code>' + esc(file.file) + '</code></td>';
+                    html += checkCell(file);
+                    html += '<td><code>' + esc(file.file) + '</code>' + uncheckedNote(file) + '</td>';
                     html += '<td>' + esc(file.type === 'vigilante_self' ? (strings.selfType || 'Vigilant (self)') : (file.type || strings.unknown)) + '</td>';
-                    html += '<td><button type="button" class="button button-small vigilante-ignore-file" data-file="' + esc(file.file) + '">' + (strings.ignore || 'Ignore') + '</button></td>';
+                    html += actionCell(file);
                     html += '</tr>';
                 });
                 html += '</tbody></table>';

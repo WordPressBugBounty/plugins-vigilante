@@ -502,6 +502,48 @@ class Vigilante_Self_Integrity {
     }
 
     /**
+     * Whether a backslash separates folders, as it does only on Windows
+     *
+     * The same as in Vigilante_File_Integrity, and not that one: this class
+     * is also loaded on its own, and with the old one of an update in memory.
+     *
+     * @since 3.1.1
+     * @var bool
+     */
+    private static $backslash_separates = '\\' === DIRECTORY_SEPARATOR;
+
+    /**
+     * A path with forward slashes between its folders
+     *
+     * Anywhere but on Windows a backslash is one more character of a name, and
+     * a file added to this folder must not pass for one that was published.
+     *
+     * @since 3.1.1
+     *
+     * @param string $path Path.
+     * @return string
+     */
+    private static function slashes( $path ) {
+        return self::$backslash_separates ? str_replace( '\\', '/', (string) $path ) : (string) $path;
+    }
+
+    /**
+     * What wp_normalize_path() does, with a backslash read as slashes() reads it
+     *
+     * @since 3.1.1
+     *
+     * @param string $path Path.
+     * @return string
+     */
+    private static function normal_path( $path ) {
+        if ( self::$backslash_separates ) {
+            return wp_normalize_path( $path );
+        }
+
+        return str_replace( "\0", '\\', wp_normalize_path( str_replace( '\\', "\0", (string) $path ) ) );
+    }
+
+    /**
      * Whether a file is one of WordPress itself (wp-includes or wp-admin)
      *
      * Reflection gives the path PHP resolved, so with wp-includes linked from
@@ -514,12 +556,12 @@ class Vigilante_Self_Integrity {
      * @return bool
      */
     private static function declared_in_core( $file ) {
-        $file = wp_normalize_path( (string) $file );
+        $file = self::normal_path( $file );
         foreach ( array( ABSPATH . WPINC . '/', ABSPATH . 'wp-admin/' ) as $folder ) {
-            $folders = array( wp_normalize_path( $folder ) );
+            $folders = array( self::normal_path( $folder ) );
             $real    = realpath( $folder );
             if ( false !== $real ) {
-                $folders[] = trailingslashit( wp_normalize_path( $real ) );
+                $folders[] = trailingslashit( self::normal_path( $real ) );
             }
             foreach ( $folders as $prefix ) {
                 if ( 0 === strpos( $file, $prefix ) ) {
@@ -1759,7 +1801,7 @@ class Vigilante_Self_Integrity {
                     break;
                 }
 
-                $relative = str_replace( '\\', '/', substr( $file->getPathname(), strlen( $root ) + 1 ) );
+                $relative = self::slashes( substr( $file->getPathname(), strlen( $root ) + 1 ) );
                 $is_link  = $file->isLink();
 
                 if ( ! $is_link && $file->isDir() ) {

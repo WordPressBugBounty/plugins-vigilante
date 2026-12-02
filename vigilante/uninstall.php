@@ -165,6 +165,9 @@ function vigilante_uninstall_site() {
     // so clear every instance regardless of args.
     wp_unschedule_hook( 'vigilante_fi_postupdate_verify' );
 
+    // And so are the retries of the weekly Security Check on a network (3.1.1).
+    wp_unschedule_hook( 'vigilante_analyzer_weekly_scan' );
+
     // Drop custom tables
     $tables = array(
         $wpdb->prefix . 'vigilante_activity_log',
@@ -204,6 +207,7 @@ function vigilante_uninstall_site() {
         'vigilante_firewall_blocks',
         'vigilante_lockouts_moved',
         'vigilante_network_tasks_lock',
+        'vigilante_weekly_scan_lock',
         'vigilante_critical_files_baseline',
         'vigilante_activated_time',
         'vigilante_analyzer_last_scan',

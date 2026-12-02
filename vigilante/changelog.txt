@@ -3,6 +3,26 @@ Vigilant — Full changelog
 For each release, see the entries below. The latest version is always at the top.
 The current release notes also live in readme.txt under "== Changelog ==".
 
+= 3.1.1 =
+Faster file scans, lighter maintenance on large networks, and the PHP security release of November 2026 in Security Check. Fixes scan results that were not stored.
+
+* New: File Integrity reports the PHP files that updates leave in their folders, when two scans in a row find them.
+* New: Security Check includes the PHP security release of November 2026 and PHP 8.6, and lists every critical release that is missing.
+* New: on a network, the activity log shows the 404 page copies and weekly Security Checks that had to be skipped.
+* Improved: plugin checksums from WordPress.org are kept for 4 to 7 days, and requested again before a change is reported.
+* Improved: scheduled scans can reuse the status of plugins on WordPress.org for up to 12 hours.
+* Improved: scan results are no longer loaded on every page.
+* Improved: ignored files are checked within a time limit, smallest first. Those not checked are shown as Still ignored.
+* Improved: on a network, weekly Security Checks run one at a time.
+* Improved: on a network, the 404 page copies are renewed in batches and no longer start the tasks of each subsite. Subsites with no visits depend on their own cron again.
+* Improved: rate limiting writes less to the database.
+* Fix: on a network, the main site maintenance, or several Security Checks at once, could leave every site waiting.
+* Fix: an invalid answer from WordPress.org could show an open plugin as removed. A check cut short lost the status of the plugins it had not reached, and whether they were ignored.
+* Fix: some characters in a file name, such as emojis in old databases, kept the scan results from being stored, but the scan date still changed.
+* Fix: File Integrity and self-protection could overlook files with certain names.
+* Fix: checking a very large ignored file could stop the scan.
+* Fix: the notice that your password is about to expire came back on the next screen. Closing it now hides it until the next day, except on the last day.
+
 = 3.1.0 =
 * New: on a multisite network, Vigilant has one configuration for the whole network, set in Network Admin › Vigilant, and every site follows it. Each site keeps its own IP and User-Agent lists, login IP whitelist, login address and whether its users are told when it changes, alert recipients, the CSP report address and the addresses left out of its activity log. On each site the network settings are shown read-only and labelled, and they are changed from the network admin only, also by a network administrator working on the main site. On the main site, its CSP report address, its login address, its login IP whitelist and its alert recipients act on every site, so changing them takes a network administrator. Single sites work as before. Props to @calzbert for the _Vigilante Network Sync_ design that informed this feature.
 * New: the first screen a network administrator opens on the main site after updating, or wp vigilante network-config migrate, gives the network the configuration of the main site, in batches and without touching the subsites. A report then names the sites whose settings were different or stricter, without their values, and links each setting to where it is changed; each network administrator can dismiss it, and Settings & Tools keeps a link to it. Redirect HTTP to HTTPS and Fix mixed content stay on if any site had them, and none of the four HTTPS settings acts on a site that is not already on HTTPS. Subsites that never saved their settings blocked XML-RPC entirely; they now follow the main site, which blocks pingbacks only. A site that changes its settings while the migration runs is read again before the switch. Going back to 3.0.14 keeps working: each subsite still has its own settings, and the main site has the network ones, and what the main site changes meanwhile becomes the network configuration again on the way back, server rules included.

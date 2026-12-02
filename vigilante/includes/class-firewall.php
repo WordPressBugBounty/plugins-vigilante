@@ -1368,10 +1368,12 @@ class Vigilante_Firewall {
         $network_count = is_multisite() && ! is_user_logged_in();
         $window        = $network_count ? Vigilante_Settings::shared_transient_get( $transient_key ) : get_transient( $transient_key );
         $now           = time();
+        $open          = true;
 
         // Counts stored before 2.9.5 were a bare integer with no window start.
         // There is no way to tell how old such a count is, so open a new window.
         if ( ! is_array( $window ) || ! isset( $window['start'], $window['count'] ) ) {
+            $open   = false;
             $window = array(
                 'start' => $now,
                 'count' => 0,
@@ -1380,6 +1382,7 @@ class Vigilante_Firewall {
 
         // Window elapsed: start counting again, even under continuous traffic.
         if ( ( $now - absint( $window['start'] ) ) >= self::RATE_LIMIT_WINDOW ) {
+            $open   = false;
             $window = array(
                 'start' => $now,
                 'count' => 0,
@@ -1432,6 +1435,11 @@ class Vigilante_Firewall {
             $this->block_request( 'rate_limit', __( 'Rate limit exceeded. Please try again later.', 'vigilante' ), 429 );
         }
 
+        // In a window that is already open, only the count changes (3.1.1).
+        if ( $open && $this->update_window( $transient_key, $window, $network_count ) ) {
+            return;
+        }
+
         // The TTL only garbage-collects the payload once the IP goes quiet; what
         // bounds the count is the window reset above, not the expiry.
         if ( $network_count ) {
@@ -1439,6 +1447,62 @@ class Vigilante_Firewall {
         } else {
             set_transient( $transient_key, $window, self::RATE_LIMIT_WINDOW );
         }
+    }
+
+    /**
+     * Write the count of a window that is already open, and nothing else
+     *
+     * set_transient() also renews the expiry, a second write on every request
+     * of every visitor, and it changes nothing: the expiry set when the window
+     * opened lasts as long as the window itself. The row is never created
+     * here, only updated. When nothing was updated, because another request
+     * has just found the row expired and deleted it, or wrote this same count,
+     * the caller goes on with set_transient() as until 3.1.0, and what this
+     * request has read of the row stays in its cache. That matters: without
+     * the count but with its expiry, set_transient() would take the expiry for
+     * stored and create the count alone. A row with no expiry is never
+     * removed, and anonymous traffic would go on adding them. With a
+     * persistent object cache the transients are not in the database, and
+     * nothing changes.
+     *
+     * @since 3.1.1
+     *
+     * @param string $transient_key Transient name.
+     * @param array  $window        Window, with its start and its count.
+     * @param bool   $network_count Whether the count is the network's.
+     * @return bool Whether the count was stored.
+     */
+    private function update_window( $transient_key, $window, $network_count ) {
+        global $wpdb;
+
+        if ( wp_using_ext_object_cache() ) {
+            return false;
+        }
+
+        $value = maybe_serialize( $window );
+
+        if ( $network_count ) {
+            $network_id = get_current_network_id();
+            $name       = '_site_transient_' . $transient_key;
+
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- updates one value without its expiry, which the transients API does not offer; the copy in the cache of the request is removed below.
+            $updated = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->sitemeta} SET meta_value = %s WHERE site_id = %d AND meta_key = %s", $value, $network_id, $name ) );
+            $cached  = array( $network_id . ':' . $name, 'site-options' );
+        } else {
+            $name = '_transient_' . $transient_key;
+
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- updates one value without its expiry, which the transients API does not offer; the copy in the cache of the request is removed below.
+            $updated = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s", $value, $name ) );
+            $cached  = array( $name, 'options' );
+        }
+
+        if ( (int) $updated < 1 ) {
+            return false;
+        }
+
+        wp_cache_delete( $cached[0], $cached[1] );
+
+        return true;
     }
 
     /**

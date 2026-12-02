@@ -79,6 +79,22 @@ class Vigilante_File_Integrity {
     private $ignored_changed = array();
 
     /**
+     * Fingerprints taken since start_fingerprints(), keyed by path
+     *
+     * @since 3.1.1
+     * @var array<string,string>
+     */
+    private $fingerprints = array();
+
+    /**
+     * When the time for the fingerprints ends; 0 until the first one
+     *
+     * @since 3.1.1
+     * @var float
+     */
+    private $fingerprints_deadline = 0.0;
+
+    /**
      * Scan start time for timeout control
      *
      * @var float
@@ -107,6 +123,62 @@ class Vigilante_File_Integrity {
      * @since 3.0.10
      */
     const IGNORED_FOLDER_MAX_BYTES = 52428800;
+
+    /**
+     * Folders of wp-content where WordPress works while it updates
+     *
+     * @since 3.1.1
+     */
+    const UPDATE_FOLDERS = array( 'upgrade', 'upgrade-temp-backup' );
+
+    /**
+     * Most files remembered from one scan to the next for each update folder
+     *
+     * The copy of a large plugin has thousands, and they are stored with the
+     * results of the scan. Always the ones with the lowest fingerprints, so two
+     * scans remember the same ones. When there are this many, the next scan
+     * reports whatever PHP is in the folder (update_leftovers()).
+     *
+     * @since 3.1.1
+     */
+    const LEFTOVER_FILES = 2000;
+
+    /**
+     * Most rows reported for each update folder
+     *
+     * Each loose file is a row, and thousands of them did not fit where the
+     * results are stored. With more, the whole folder is one row.
+     *
+     * @since 3.1.1
+     */
+    const LEFTOVER_ROWS = 100;
+
+    /**
+     * Seconds for the fingerprints of all the ignored files of a scan
+     *
+     * Their own, and not what is left of the 60 of the scan: they are taken
+     * when it ends, so on a site that uses them all there would never be any,
+     * and every ignored file would be back in every scan.
+     *
+     * @since 3.1.1
+     */
+    const FINGERPRINT_SECONDS = 20;
+
+    /**
+     * Seconds of the request the fingerprints leave for what comes after them
+     *
+     * @since 3.1.1
+     */
+    const FINGERPRINT_RESERVE = 10;
+
+    /**
+     * Whether the last get_plugin_checksums() answered with the copy kept
+     *
+     * @since 3.1.1
+     *
+     * @var bool
+     */
+    private $plugin_checksums_cached = false;
 
     /**
      * Maximum scan time in seconds (default 60s for thorough scanning)
@@ -147,6 +219,17 @@ class Vigilante_File_Integrity {
      * @since 3.0.8
      */
     const CLOSED_PLUGINS_SECONDS = 35;
+
+    /**
+     * Seconds a scheduled scan keeps what WordPress.org last said about a plugin
+     *
+     * Asking about 57 plugins took 27.6 seconds (Testing, 4 Oct 2026), and the
+     * daily check of closed plugins asks about all of them too. A scan by hand
+     * always asks.
+     *
+     * @since 3.1.1
+     */
+    const CLOSED_PLUGINS_REUSE = 43200;
 
     /**
      * Seconds a request for the checksums of WordPress.org may wait
@@ -247,6 +330,19 @@ class Vigilante_File_Integrity {
      * @var int
      */
     private $content_folders_time = 10;
+
+    /**
+     * Seconds for each of the folders of the updates, apart from those of the others
+     *
+     * They go first, and what an update left there, or somebody put there on
+     * purpose, could use up the time of the rest, the translations among them,
+     * in every scan (first blind review of 3.1.1). Each one has its own, so
+     * that one cannot leave the other without any either.
+     *
+     * @since 3.1.1
+     * @var int|float
+     */
+    private $update_folders_time = 5;
 
     /**
      * Whether an expression of the search for hidden code gave up on the file
@@ -1504,7 +1600,7 @@ class Vigilante_File_Integrity {
         }
 
         if ( $changed ) {
-            self::stored_update( 'vigilante_last_integrity_results', $results );
+            self::stored_update( 'vigilante_last_integrity_results', $results, false );
         }
     }
 
@@ -2167,16 +2263,14 @@ class Vigilante_File_Integrity {
      * Run a scheduled scan
      */
     public function run_scheduled_scan() {
-        $results = $this->run_scan();
+        $results = $this->run_scan( true );
 
         // Another scan was running and saves its own result (B111).
         if ( false === $results ) {
             return;
         }
 
-        // Store last scan time
-        self::stored_update( 'vigilante_last_integrity_scan', time() );
-        self::stored_update( 'vigilante_last_integrity_results', $results );
+        self::save_scan( $results );
     }
 
     /**
@@ -2315,7 +2409,9 @@ class Vigilante_File_Integrity {
                     break;
                 }
             }
-            $checksums = $this->get_plugin_checksums( $slug, $version );
+            // Never a copy kept, not even with the grace window over because
+            // WP-Cron was late: this says whether the update is a good one.
+            $checksums = $this->get_plugin_checksums( $slug, $version, true );
             $base_dir  = WP_PLUGIN_DIR . '/' . $slug;
         } else {
             $theme = wp_get_theme( $slug );
@@ -2352,7 +2448,10 @@ class Vigilante_File_Integrity {
             return;
         }
 
-        // Compare every shipped file against the fresh manifest.
+        // Compare every shipped file against the fresh manifest. With no
+        // fingerprint from before: a scan of this same request can have taken
+        // one, and it would hide a file that changed since.
+        $this->start_fingerprints();
         $mismatched = array();
         foreach ( $checksums as $file => $expected ) {
             if ( in_array( $file, $this->plugin_known_false_positives, true ) ) {
@@ -2432,9 +2531,10 @@ class Vigilante_File_Integrity {
     /**
      * Run a full integrity scan
      *
-     * @return array Scan results.
+     * @param bool $scheduled Whether the schedule started it, and not somebody by hand (since 3.1.1).
+     * @return array|false Scan results, or false when another scan is running.
      */
-    public function run_scan() {
+    public function run_scan( $scheduled = false ) {
         // Initialize scan timer
         $this->scan_start_time = microtime( true );
 
@@ -2624,6 +2724,14 @@ class Vigilante_File_Integrity {
         $not_checked['areas']   = array_values( array_unique( $not_checked['areas'] ) );
         $results['not_checked'] = $not_checked;
 
+        // What the next scan compares the update folders with. A scan that did
+        // not get to them leaves what there was.
+        if ( null !== $content_results ) {
+            $results['update_leftovers'] = $content_results['leftovers'];
+        } elseif ( ! empty( $options['scan_plugins'] ) ) {
+            $results['update_leftovers'] = $this->previous_leftovers();
+        }
+
         // Only with plugins or themes left out: a scan that reached them all
         // has nothing to make room for.
         if ( ! empty( $not_checked['plugins'] ) || ! empty( $not_checked['themes'] ) || array_intersect( array( 'plugins', 'themes' ), $not_checked['areas'] ) ) {
@@ -2631,6 +2739,7 @@ class Vigilante_File_Integrity {
         }
 
         // Filter out ignored files from all result categories
+        $this->start_fingerprints( array( $results['modified'], $results['suspicious'], $results['extra'] ) );
         $results['modified']   = $this->filter_ignored( $results['modified'] );
         $results['suspicious'] = $this->filter_ignored( $results['suspicious'] );
         $results['extra']      = $this->filter_ignored( $results['extra'] );
@@ -2673,6 +2782,12 @@ class Vigilante_File_Integrity {
             );
         }
 
+        // Before anything is done with them, so the email and the screens get
+        // the same names. Whether a finding is new is decided with the real
+        // ones, which lead to the content of the file (notification_keys()).
+        $found   = $results;
+        $results = self::storable( $results );
+
         // Saved here, as soon as the files are done, and not only by whoever
         // called: what comes next asks WordPress.org about every plugin and
         // sends the email, outside the scan clock, and a server that stopped
@@ -2697,12 +2812,12 @@ class Vigilante_File_Integrity {
                 require_once VIGILANTE_INCLUDES_DIR . 'class-plugin-status.php';
             }
             $closed_checker = new Vigilante_Plugin_Status( $this->settings, $this->activity_log );
-            $closed_checker->check_all_plugins( true, true );
+            $closed_checker->check_all_plugins( true, true, $scheduled ? self::CLOSED_PLUGINS_REUSE : 0 );
         }
 
         // Send email notification based on notify_level (now also includes closed
         // plugins picked up just above).
-        $this->maybe_send_notification( $results );
+        $this->maybe_send_notification( $results, $found );
 
         return $results;
     }
@@ -3144,6 +3259,88 @@ class Vigilante_File_Integrity {
     }
 
     /**
+     * Store the results of a scan, and its date only when they were stored
+     *
+     * Until 3.1.0 the date went first and nothing looked at whether the
+     * results were stored. When the database refused them, the screens kept
+     * the last ones that were, perhaps clean, as if they were recent. With
+     * the old date, the notice of scans that do not finish comes out by
+     * itself (is_scan_overdue()).
+     *
+     * @since 3.1.1
+     *
+     * @param array $results Scan results, as run_scan() returns them.
+     * @return bool Whether they are stored.
+     */
+    public static function save_scan( $results ) {
+        // Not autoloaded (3.1.1): only the screens of Vigilant, its buttons and
+        // Security Check read the results, which can be large, and no visit
+        // does. Every write says so, because the option can be deleted and
+        // created again. There is no migration: an existing option changes
+        // with the next write that changes its value, and a scan always does
+        // (its time is in the results).
+        $saved = self::stored_update( 'vigilante_last_integrity_results', $results, false );
+
+        // It also says no when these results were already there: a scan stores
+        // them when it ends, and whoever started it stores them again.
+        if ( ! $saved && maybe_serialize( $results ) !== maybe_serialize( self::stored_get( 'vigilante_last_integrity_results' ) ) ) {
+            return false;
+        }
+
+        self::stored_update( 'vigilante_last_integrity_scan', time() );
+
+        return true;
+    }
+
+    /**
+     * The results of a scan with only texts that the database takes
+     *
+     * The name of a file can hold what the database does not: on Linux it is
+     * any list of bytes, and an emoji does not fit in a utf8mb3 table. WordPress
+     * then refuses the whole value, so the name of one file was enough for no
+     * scan to be stored (third blind review of 3.1.1, and also in 3.1.0). Each
+     * byte of what it does not take is written as \xNN, and the rest stays.
+     *
+     * @since 3.1.1
+     *
+     * @param array $results Scan results.
+     * @return array
+     */
+    private static function storable( $results ) {
+        global $wpdb;
+
+        $network = Vigilante_Settings::network_tasks();
+        $table   = $network ? $wpdb->sitemeta : $wpdb->options;
+        $column  = $network ? 'meta_value' : 'option_value';
+        $taken   = static function ( $text ) use ( $wpdb, $table, $column ) {
+            $valid = $wpdb->strip_invalid_text_for_column( $table, $column, $text );
+
+            // An error is about the table, not about this text.
+            return is_wp_error( $valid ) || $valid === $text;
+        };
+
+        array_walk_recursive(
+            $results,
+            static function ( &$value ) use ( $taken ) {
+                if ( ! is_string( $value ) || ! preg_match( '/[\x80-\xFF]/', $value ) || $taken( $value ) ) {
+                    return;
+                }
+
+                // A character of UTF-8 at a time, or a byte that is not part of one.
+                $value = preg_replace_callback(
+                    '/[\xC2-\xDF][\x80-\xBF]|[\xE0-\xEF][\x80-\xBF]{2}|[\xF0-\xF4][\x80-\xBF]{3}|[\x80-\xFF]/',
+                    static function ( $match ) use ( $taken ) {
+                        return $taken( $match[0] ) ? $match[0] : '\x' . implode( '\x', str_split( strtoupper( bin2hex( $match[0] ) ), 2 ) );
+                    },
+                    $value
+                );
+            }
+        );
+
+        return $results;
+    }
+
+    /**
      * Save the result of a scan and close its marker
      *
      * @since 3.0.8
@@ -3151,8 +3348,7 @@ class Vigilante_File_Integrity {
      * @param array $results Scan results.
      */
     private function store_results( $results ) {
-        self::stored_update( 'vigilante_last_integrity_scan', time() );
-        self::stored_update( 'vigilante_last_integrity_results', $results );
+        self::save_scan( $results );
 
         // Only this scan's marker, and the notice of an unfinished scan only
         // when that marker was still this scan's (B111).
@@ -3803,7 +3999,7 @@ class Vigilante_File_Integrity {
         return sprintf(
             /* translators: %s: Folder path */
             __( 'The folder %s could not be read, so what is inside it was not checked.', 'vigilante' ),
-            str_replace( ABSPATH, '', $path )
+            self::without_prefix( $path, ABSPATH )
         );
     }
 
@@ -3869,7 +4065,7 @@ class Vigilante_File_Integrity {
                         continue;
                     }
 
-                    $relative = $this->normalize_rel_path( str_replace( '\\', '/', str_replace( ABSPATH, '', $file_path ) ) );
+                    $relative = $this->normalize_rel_path( self::without_prefix( $file_path, ABSPATH ) );
 
                     if ( isset( $checksums[ $relative ] ) || $this->is_path_excluded( $file_path ) ) {
                         continue;
@@ -3994,7 +4190,7 @@ class Vigilante_File_Integrity {
             $real       = realpath( untrailingslashit( $theme->get_theme_root() ) . '/' . ( false === $slash ? $stylesheet : substr( $stylesheet, 0, $slash ) ) );
 
             if ( false !== $real ) {
-                $theme_folders[ wp_normalize_path( $real ) ] = true;
+                $theme_folders[ self::normal_path( $real ) ] = true;
             }
         }
 
@@ -4013,14 +4209,14 @@ class Vigilante_File_Integrity {
             $real = '' === (string) $plugin_root ? false : realpath( $plugin_root );
 
             if ( false !== $real ) {
-                $plugin_roots[ wp_normalize_path( $real ) ] = true;
+                $plugin_roots[ self::normal_path( $real ) ] = true;
             }
         }
 
         $theme_roots = array();
         foreach ( array_merge( array( get_theme_root() ), is_array( $wp_theme_directories ) ? $wp_theme_directories : array() ) as $theme_root ) {
             $real = '' === (string) $theme_root ? false : realpath( $theme_root );
-            $real = false === $real ? '' : wp_normalize_path( $real );
+            $real = false === $real ? '' : self::normal_path( $real );
 
             if ( '' === $real || isset( $theme_roots[ $real ] ) || self::is_inside_any( $real, $plugin_roots ) ) {
                 continue;
@@ -4054,13 +4250,13 @@ class Vigilante_File_Integrity {
                     continue;
                 }
 
-                $relative = str_replace( ABSPATH, '', $path );
+                $relative = self::without_prefix( $path, ABSPATH );
 
                 // A folder among the plugins or the themes that WordPress does
                 // not list as one: no scan had a turn for it.
                 if ( is_dir( $path ) ) {
                     $real   = realpath( $path );
-                    $listed = 'plugins' === $kind ? isset( $plugin_folders[ $entry ] ) : ( 'themes' === $kind ? ( false !== $real && isset( $theme_folders[ wp_normalize_path( $real ) ] ) ) : true );
+                    $listed = 'plugins' === $kind ? isset( $plugin_folders[ $entry ] ) : ( 'themes' === $kind ? ( false !== $real && isset( $theme_folders[ self::normal_path( $real ) ] ) ) : true );
 
                     // A link is followed like any other folder, because what
                     // is behind it is reached by its address just the same,
@@ -4163,9 +4359,10 @@ class Vigilante_File_Integrity {
      * Plugins, themes, must-use plugins and uploads have their own scans and
      * are skipped here. The folders whose name says cache go last, and the
      * whole walk has a share of the scan time of its own, so a cache with a
-     * hundred thousand files costs that share and no more.
+     * hundred thousand files costs that share and no more. Each of the two
+     * update folders, which go first, has another one (3.1.1).
      *
-     * @return array Array with 'suspicious', 'extra', 'unverified' and 'errors' sub-arrays.
+     * @return array Array with 'suspicious', 'extra', 'unverified', 'errors' and 'leftovers' sub-arrays.
      */
     private function scan_content_folders() {
         $found = array(
@@ -4173,11 +4370,18 @@ class Vigilante_File_Integrity {
             'extra'      => array(),
             'unverified' => array(),
             'errors'     => array(),
+            'leftovers'  => array(),
         );
+
+        // What an update leaves in its folders (3.1.1): the PHP files found in
+        // each one, and the folders that were looked at to the end.
+        $leftovers = array();
+        $finished  = array();
 
         $entries = is_dir( WP_CONTENT_DIR ) ? scandir( WP_CONTENT_DIR ) : false;
 
         if ( ! is_array( $entries ) ) {
+            $found['leftovers'] = $this->previous_leftovers();
             return $found;
         }
 
@@ -4186,7 +4390,7 @@ class Vigilante_File_Integrity {
 
         $uploads      = wp_get_upload_dir();
         $uploads_real = empty( $uploads['basedir'] ) ? false : realpath( $uploads['basedir'] );
-        $uploads_real = false === $uploads_real ? '' : wp_normalize_path( $uploads_real );
+        $uploads_real = false === $uploads_real ? '' : self::normal_path( $uploads_real );
         $own          = array();
         $roots        = array_merge(
             array( WP_PLUGIN_DIR, defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : '', get_theme_root() ),
@@ -4197,7 +4401,7 @@ class Vigilante_File_Integrity {
             $real = '' === (string) $root ? false : realpath( $root );
 
             if ( false !== $real ) {
-                $own[ wp_normalize_path( $real ) ] = true;
+                $own[ self::normal_path( $real ) ] = true;
             }
         }
 
@@ -4220,7 +4424,7 @@ class Vigilante_File_Integrity {
             }
 
             $real = realpath( $path );
-            $real = false === $real ? '' : wp_normalize_path( $real );
+            $real = false === $real ? '' : self::normal_path( $real );
 
             // A folder with a scan of its own, or a link into one. A link to
             // anywhere else is walked like the folder it stands for: deploy
@@ -4241,31 +4445,48 @@ class Vigilante_File_Integrity {
             $folders[] = $entry;
         }
 
+        // The folders of the updates first (3.1.1): they are empty most of the
+        // time, and at the end of the list another folder could use up the time
+        // in every scan. The caches last.
+        $order = static function ( $folder ) {
+            if ( in_array( $folder, self::UPDATE_FOLDERS, true ) ) {
+                return 0;
+            }
+
+            return false !== stripos( $folder, 'cache' ) ? 2 : 1;
+        };
+
         usort(
             $folders,
-            static function ( $a, $b ) {
-                $a_cache = false !== stripos( $a, 'cache' );
-                $b_cache = false !== stripos( $b, 'cache' );
-
-                return $a_cache === $b_cache ? strcmp( $a, $b ) : ( $a_cache ? 1 : -1 );
+            static function ( $a, $b ) use ( $order ) {
+                return $order( $a ) === $order( $b ) ? strcmp( $a, $b ) : $order( $a ) - $order( $b );
             }
         );
 
         $php_extensions = self::php_extensions();
         $config_files   = array( '.htaccess', '.user.ini', 'php.ini' );
-        $deadline       = microtime( true ) + $this->content_folders_time;
+        $content_end    = 0;
 
         // A folder with a scan of its own nested further down, or one the
         // user left out, is not walked at all.
         $skip = function ( $folder ) use ( $own ) {
             $real = realpath( $folder );
 
-            return ( false !== $real && isset( $own[ wp_normalize_path( $real ) ] ) ) || $this->is_path_excluded( $folder . '/.' );
+            return ( false !== $real && isset( $own[ self::normal_path( $real ) ] ) ) || $this->is_path_excluded( $folder . '/.' );
         };
 
         foreach ( $folders as $entry ) {
             $path      = WP_CONTENT_DIR . '/' . $entry;
             $php_files = 0;
+            $is_update = in_array( $entry, self::UPDATE_FOLDERS, true );
+            $whole     = true;
+
+            // The time of the others starts when their turn comes.
+            if ( ! $is_update && ! $content_end ) {
+                $content_end = microtime( true ) + $this->content_folders_time;
+            }
+
+            $deadline = $is_update ? microtime( true ) + $this->update_folders_time : $content_end;
 
             try {
                 foreach ( self::walk_folder( $path, $skip ) as $file ) {
@@ -4277,9 +4498,15 @@ class Vigilante_File_Integrity {
                         $found['errors'][] = sprintf(
                             /* translators: %s: Folder path */
                             __( 'The folders of wp-content outside plugins, themes and uploads were not checked completely: the time for them ran out in %s. If that folder only holds files that change all the time, such as a cache, add it to Excluded Paths.', 'vigilante' ),
-                            str_replace( ABSPATH, '', $path )
+                            self::without_prefix( $path, ABSPATH )
                         );
-                        break 2;
+
+                        if ( ! $is_update ) {
+                            break 2;
+                        }
+
+                        $whole = false;
+                        break;
                     }
 
                     $file_path = $file->getPathname();
@@ -4287,6 +4514,7 @@ class Vigilante_File_Integrity {
                     if ( $file->isDir() ) {
                         if ( ! $file->isReadable() ) {
                             $found['errors'][] = self::unreadable_folder_error( $file_path );
+                            $whole             = false;
                         }
                         continue;
                     }
@@ -4294,7 +4522,7 @@ class Vigilante_File_Integrity {
                     $basename = strtolower( basename( $file_path ) );
 
                     if ( in_array( $basename, $config_files, true ) ) {
-                        $config = $this->is_path_excluded( $file_path ) ? null : self::server_config_finding( $file_path, str_replace( ABSPATH, '', $file_path ) );
+                        $config = $this->is_path_excluded( $file_path ) ? null : self::server_config_finding( $file_path, self::without_prefix( $file_path, ABSPATH ) );
 
                         if ( $config ) {
                             $found[ $config['category'] ][] = $config['item'];
@@ -4316,7 +4544,7 @@ class Vigilante_File_Integrity {
                         continue;
                     }
 
-                    $relative = str_replace( ABSPATH, '', $file_path );
+                    $relative = self::without_prefix( $file_path, ABSPATH );
 
                     if ( false === $literal && '.l10n.php' === substr( $basename, -9 ) ) {
                         // Reported whatever the search finds, like a PHP file
@@ -4346,7 +4574,7 @@ class Vigilante_File_Integrity {
                             'file'   => $relative,
                             'type'   => 'suspicious_content',
                             /* translators: 1: Plugin or theme name, or the folder the file is in, 2: Suspicious pattern found */
-                            'reason' => sprintf( __( 'File in %1$s with suspicious code: %2$s', 'vigilante' ), str_replace( ABSPATH, '', $path ), $pattern ),
+                            'reason' => sprintf( __( 'File in %1$s with suspicious code: %2$s', 'vigilante' ), self::without_prefix( $path, ABSPATH ), $pattern ),
                         );
                     } elseif ( null === $pattern ) {
                         $found['extra'][] = $this->not_searched_item( $file_path, $relative );
@@ -4358,18 +4586,230 @@ class Vigilante_File_Integrity {
                         );
                     } else {
                         $php_files++;
+
+                        if ( $is_update ) {
+                            $inside = ltrim( substr( self::normal_path( $file_path ), strlen( self::normal_path( $path ) ) ), '/' );
+
+                            $leftovers[ $entry ][ self::leftover_name( $entry, $inside ) ][] = $inside;
+                        }
                     }
                 }
+
+                $finished[ $entry ] = $whole;
             } catch ( Exception $e ) {
                 $found['errors'][] = self::unreadable_folder_error( $path );
             }
 
             if ( $php_files > 0 ) {
-                $found['unverified'][] = str_replace( ABSPATH, '', $path );
+                $found['unverified'][] = self::without_prefix( $path, ABSPATH );
             }
         }
 
+        $looked_at = array();
+        foreach ( array_intersect( $folders, self::UPDATE_FOLDERS ) as $entry ) {
+            $looked_at[ $entry ] = ! empty( $finished[ $entry ] );
+        }
+
+        $leftovers          = $this->update_leftovers( $leftovers, $looked_at );
+        $found['leftovers'] = $leftovers['seen'];
+        $found['extra']     = array_merge( $found['extra'], $leftovers['extra'] );
+
         return $found;
+    }
+
+    /**
+     * Where a PHP file of an update folder is listed: its own folder, or itself when it is loose
+     *
+     * A folder per package, and not a row per file: the copy of a large plugin
+     * has thousands. WordPress keeps those copies one level further down, in
+     * upgrade-temp-backup/plugins and upgrade-temp-backup/themes.
+     *
+     * @since 3.1.1
+     *
+     * @param string $entry  Update folder, one of UPDATE_FOLDERS.
+     * @param string $inside Path of the file in it.
+     * @return string Path in the update folder.
+     */
+    private static function leftover_name( $entry, $inside ) {
+        $parts = explode( '/', $inside );
+        $depth = 'upgrade-temp-backup' === $entry && in_array( $parts[0], array( 'plugins', 'themes' ), true ) ? 2 : 1;
+
+        return implode( '/', array_slice( $parts, 0, $depth ) );
+    }
+
+    /**
+     * The PHP files that stay in the update folders, and which of them to report
+     *
+     * WordPress deletes what it puts there when the update ends, so PHP code
+     * that stays can be an update cut short, an old copy of a plugin or
+     * something somebody put there. A file is reported when two scans in a row
+     * find it and no update is under way. File by file, and not by the list of
+     * a folder as a whole: adding a file to it, or changing the name of one
+     * before each scan, would hide the ones that stay (first blind review of
+     * 3.1.1). By their names, and not by their dates, which can be forged.
+     * What has hidden code is reported by the first scan, as anywhere else in
+     * wp-content.
+     *
+     * Only fingerprints are stored, in one list for each folder, and never a
+     * name: a name the database refuses left every scan without its results
+     * (third blind review of 3.1.1).
+     *
+     * @since 3.1.1
+     *
+     * @param array $files     Files found: for each update folder, lists of paths keyed by what they are listed under.
+     * @param array $looked_at Update folders that there are, and whether each one was looked at to the end.
+     * @return array {
+     *     @type array $seen  What the next scan compares with: for each folder, a list of short fingerprints.
+     *     @type array $extra Findings.
+     * }
+     */
+    private function update_leftovers( $files, $looked_at ) {
+        $previous  = $this->previous_leftovers();
+        $under_way = null;
+        $result    = array(
+            'seen'  => array(),
+            'extra' => array(),
+        );
+
+        foreach ( $looked_at as $entry => $whole ) {
+            $rows  = $files[ $entry ] ?? array();
+            $known = isset( $previous[ $entry ] ) && is_array( $previous[ $entry ] ) ? array_fill_keys( $previous[ $entry ], true ) : array();
+            $now   = array();
+            $stay  = array();
+
+            // With that many, which ones stay is not known: one could hide
+            // behind others with lower fingerprints that change before each
+            // scan, or that are no longer there (second blind review of 3.1.1).
+            $full = count( $known ) >= self::LEFTOVER_FILES;
+
+            foreach ( $rows as $name => $inside ) {
+                foreach ( $inside as $file ) {
+                    $fingerprint         = substr( md5( $file ), 0, 12 );
+                    $now[ $fingerprint ] = true;
+
+                    if ( $full || isset( $known[ $fingerprint ] ) ) {
+                        $stay[ $name ] = ( $stay[ $name ] ?? 0 ) + 1;
+                    }
+                }
+            }
+
+            // Of a folder that was not looked at to the end, what was known
+            // stays: what was not seen this time can still be there.
+            $now = array_map( 'strval', array_keys( $whole ? $now : $now + $known ) );
+            sort( $now, SORT_STRING );
+
+            if ( $now ) {
+                $result['seen'][ $entry ] = array_slice( $now, 0, self::LEFTOVER_FILES );
+            }
+
+            if ( ! $stay ) {
+                continue;
+            }
+
+            if ( null === $under_way ) {
+                $under_way = self::update_under_way();
+            }
+
+            if ( $under_way ) {
+                continue;
+            }
+
+            $folder = self::without_prefix( WP_CONTENT_DIR . '/' . $entry, ABSPATH );
+
+            if ( count( $stay ) > self::LEFTOVER_ROWS ) {
+                $result['extra'][] = self::leftover_item( $folder, array_sum( $stay ) );
+                continue;
+            }
+
+            foreach ( $stay as $name => $count ) {
+                // PHP turns a name that is a number into one.
+                $result['extra'][] = self::leftover_item( $folder . '/' . $name, $count, (string) $name === (string) $rows[ $name ][0] );
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * The finding of some PHP files that stay in an update folder
+     *
+     * @since 3.1.1
+     *
+     * @param string $file  What they are listed under.
+     * @param int    $count How many there are.
+     * @param bool   $loose Whether it is a loose file, and not a folder.
+     * @return array
+     */
+    private static function leftover_item( $file, $count, $loose = false ) {
+        return array(
+            'file'   => $file,
+            'type'   => 'update_leftovers',
+            'reason' => $loose
+                ? __( 'Loose PHP file in an update folder, with no update under way', 'vigilante' )
+                : sprintf(
+                    /* translators: %s: number of PHP files */
+                    _n( '%s PHP file in an update folder, with no update under way', '%s PHP files in an update folder, with no update under way', $count, 'vigilante' ),
+                    number_format_i18n( $count )
+                ),
+        );
+    }
+
+    /**
+     * What the previous scan found in the update folders
+     *
+     * @since 3.1.1
+     *
+     * @return array Lists of fingerprints keyed by update folder, as update_leftovers() gives them.
+     */
+    private function previous_leftovers() {
+        $previous = self::stored_get( 'vigilante_last_integrity_results', array() );
+
+        return is_array( $previous ) && isset( $previous['update_leftovers'] ) && is_array( $previous['update_leftovers'] ) ? $previous['update_leftovers'] : array();
+    }
+
+    /**
+     * Whether WordPress says that an update is under way
+     *
+     * By its locks and its .maintenance file, each for as long as WordPress
+     * itself respects it: one left behind by an update that failed would
+     * otherwise silence what that same update left. The time is the one
+     * written in them, and one in the future does not count. An update by
+     * hand of something that is not active may leave neither of them, which
+     * is why two scans have to agree (see update_leftovers()).
+     *
+     * @since 3.1.1
+     *
+     * @return bool
+     */
+    private static function update_under_way() {
+        global $wpdb;
+
+        $now    = time();
+        $recent = static function ( $since, $seconds ) use ( $now ) {
+            return $since > 0 && $since <= $now && $now - $since < $seconds;
+        };
+
+        // Core (class-core-upgrader.php) and automatic updates, with the time
+        // each lock is respected (WP_Upgrader::create_lock()).
+        $locks = array(
+            'core_updater.lock' => 15 * MINUTE_IN_SECONDS,
+            'auto_updater.lock' => HOUR_IN_SECONDS,
+        );
+
+        foreach ( $locks as $lock => $seconds ) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- core writes its locks with a direct query too, and another process can have just written this one.
+            $since = (int) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $lock ) );
+
+            if ( $recent( $since, $seconds ) ) {
+                return true;
+            }
+        }
+
+        // As wp_is_maintenance_mode(), but read and not run.
+        $maintenance = ABSPATH . '.maintenance';
+        $content     = is_file( $maintenance ) && is_readable( $maintenance ) ? (string) file_get_contents( $maintenance, false, null, 0, 1024 ) : '';
+
+        return 1 === preg_match( '/\$upgrading\s*=\s*(\d{1,12})\s*;/', $content, $match ) && $recent( (int) $match[1], 10 * MINUTE_IN_SECONDS );
     }
 
     /**
@@ -4403,7 +4843,7 @@ class Vigilante_File_Integrity {
             return true;
         }
 
-        return 0 === strpos( wp_normalize_path( $content ) . '/', wp_normalize_path( $real ) . '/' );
+        return 0 === strpos( self::normal_path( $content ) . '/', self::normal_path( $real ) . '/' );
     }
 
     /**
@@ -4417,7 +4857,7 @@ class Vigilante_File_Integrity {
             return false;
         }
 
-        return 0 === strpos( wp_normalize_path( $path ), untrailingslashit( wp_normalize_path( WP_LANG_DIR ) ) . '/' );
+        return 0 === strpos( self::normal_path( $path ), untrailingslashit( self::normal_path( WP_LANG_DIR ) ) . '/' );
     }
 
     /**
@@ -5946,13 +6386,118 @@ class Vigilante_File_Integrity {
             }
 
             $plugin_dir = WP_PLUGIN_DIR . '/' . $plugin_slug;
+            $compared   = $this->compare_plugin( $plugin_slug, $plugin_data, $has_checksums ? $checksums : null );
 
-            // Check known files against checksums (only if available)
-            if ( $has_checksums ) {
-                foreach ( $checksums as $file => $expected_hash ) {
+            // Something does not match a copy that can be a week old (3.1.1):
+            // WordPress.org can have published the same version again, so it
+            // is asked before reporting, once per plugin and scan. Its answer
+            // only counts when it brings checksums that are not the same ones;
+            // with no answer, or with a 404, what was found stays. So does it
+            // when the time runs out in the second comparison.
+            if ( $has_checksums && $this->plugin_checksums_cached && ! $compared['cut'] && ! $this->is_time_exceeded()
+                && ( $compared['modified'] || $compared['missing'] || $compared['extra'] || $compared['suspicious'] ) ) {
+                $fresh = $this->get_plugin_checksums( $plugin_slug, $version, true );
+
+                if ( is_array( $fresh ) && $fresh !== $checksums ) {
+                    $again = $this->compare_plugin( $plugin_slug, $plugin_data, $fresh );
+
+                    if ( ! $again['cut'] && ! $this->is_time_exceeded() ) {
+                        $compared = $again;
+                    }
+                }
+            }
+
+            $results['scanned'] += $compared['scanned'];
+            $results['ok']      += $compared['ok'];
+            foreach ( array( 'modified', 'missing', 'extra', 'suspicious', 'errors' ) as $key ) {
+                $results[ $key ] = array_merge( $results[ $key ] ?? array(), $compared[ $key ] );
+            }
+
+            // The time ran out among its files.
+            if ( $compared['cut'] ) {
+                break;
+            }
+
+            // The plugin had its whole turn. The one the time runs out on
+            // does not get here with time left, and is named with the ones
+            // behind it.
+            if ( ! $this->is_time_exceeded() ) {
+                $finished[ $plugin_file ] = true;
+
+                // Its folder, as a line for Excluded Paths: what a partial
+                // scan offers so that the next one spends its time on the
+                // rest. One that is already excluded was not looked at.
+                if ( ! $this->is_path_excluded( $plugin_dir . '/.' ) ) {
+                    $results['checked'][] = $this->relative_path( $plugin_dir );
+                }
+            }
+        }
+
+        // The plugins the time did not reach, by name.
+        $results['not_checked'] = array();
+
+        foreach ( $plugins as $plugin_file => $plugin_data ) {
+            if ( isset( $finished[ $plugin_file ] ) || ! $this->plugin_has_turn( dirname( $plugin_file ) ) ) {
+                continue;
+            }
+
+            $results['not_checked'][] = (string) ( $plugin_data['Name'] ?? dirname( $plugin_file ) );
+        }
+
+        // Must-use plugins, drop-ins and loose PHP files, which have no
+        // official copy and no entry in the list above.
+        $results['unlisted_checked'] = false;
+
+        if ( ! $this->is_time_exceeded() ) {
+            $unlisted = $this->scan_unlisted_code();
+
+            $results['extra']      = array_merge( $results['extra'] ?? array(), $unlisted['extra'] );
+            $results['suspicious'] = array_merge( $results['suspicious'] ?? array(), $unlisted['suspicious'] );
+            $results['unverified'] = array_merge( $results['unverified'] ?? array(), $unlisted['unverified'] );
+            $results['errors']     = array_merge( $results['errors'] ?? array(), $unlisted['errors'] );
+
+            $results['unlisted_checked'] = ! $this->is_time_exceeded();
+        }
+
+        return $results;
+    }
+
+    /**
+     * Compare the files of a plugin with its published checksums
+     *
+     * Taken out of scan_plugins() in 3.1.1, which can need it twice for a
+     * plugin.
+     *
+     * @since 3.1.1
+     *
+     * @param string     $plugin_slug Folder of the plugin.
+     * @param array      $plugin_data Header data of the plugin.
+     * @param array|null $checksums   Published checksums, or null when there are none: every file is then only
+     *                                searched for suspicious code.
+     * @return array Results, with 'cut' when the time ran out among the files of the checksums.
+     */
+    private function compare_plugin( $plugin_slug, $plugin_data, $checksums ) {
+        $results = array(
+            'scanned'    => 0,
+            'ok'         => 0,
+            'modified'   => array(),
+            'missing'    => array(),
+            'extra'      => array(),
+            'suspicious' => array(),
+            'errors'     => array(),
+            'cut'        => false,
+        );
+
+        $plugin_dir    = WP_PLUGIN_DIR . '/' . $plugin_slug;
+        $has_checksums = is_array( $checksums );
+
+        // Check known files against checksums (only if available)
+        if ( $has_checksums ) {
+            foreach ( $checksums as $file => $expected_hash ) {
                 // Check time limit inside inner loop too
                 if ( $this->is_time_exceeded() ) {
-                    break 2; // Break both loops
+                    $results['cut'] = true;
+                    return $results;
                 }
 
                 $file_path = $plugin_dir . '/' . $file;
@@ -5998,59 +6543,19 @@ class Vigilante_File_Integrity {
                     $results['ok']++;
                 }
             }
-            } // end if $has_checksums
-
-            // Detect extra/suspicious files
-            // With checksums: finds files not in the original distribution
-            // Without checksums: scans ALL plugin files but only flags suspicious patterns
-            if ( ! $this->is_time_exceeded() ) {
-                $known_files    = $has_checksums ? $checksums : array();
-                $suspicious_only = ! $has_checksums; // Without checksums, only report files with suspicious code
-                $extra_results  = $this->detect_extra_files( $plugin_dir, $known_files, 'plugin', $plugin_data['Name'], $suspicious_only );
-                $results['extra'] = array_merge( $results['extra'] ?? array(), $extra_results['extra'] );
-                $results['suspicious'] = array_merge( $results['suspicious'] ?? array(), $extra_results['suspicious'] );
-                $results['errors'] = array_merge( $results['errors'] ?? array(), $extra_results['errors'] ?? array() );
-            }
-
-            // The plugin had its whole turn. The one the time runs out on
-            // does not get here with time left, and is named with the ones
-            // behind it.
-            if ( ! $this->is_time_exceeded() ) {
-                $finished[ $plugin_file ] = true;
-
-                // Its folder, as a line for Excluded Paths: what a partial
-                // scan offers so that the next one spends its time on the
-                // rest. One that is already excluded was not looked at.
-                if ( ! $this->is_path_excluded( $plugin_dir . '/.' ) ) {
-                    $results['checked'][] = $this->relative_path( $plugin_dir );
-                }
-            }
         }
 
-        // The plugins the time did not reach, by name.
-        $results['not_checked'] = array();
-
-        foreach ( $plugins as $plugin_file => $plugin_data ) {
-            if ( isset( $finished[ $plugin_file ] ) || ! $this->plugin_has_turn( dirname( $plugin_file ) ) ) {
-                continue;
-            }
-
-            $results['not_checked'][] = (string) ( $plugin_data['Name'] ?? dirname( $plugin_file ) );
-        }
-
-        // Must-use plugins, drop-ins and loose PHP files, which have no
-        // official copy and no entry in the list above.
-        $results['unlisted_checked'] = false;
-
+        // Detect extra/suspicious files
+        // With checksums: finds files not in the original distribution
+        // Without checksums: scans ALL plugin files but only flags suspicious patterns
         if ( ! $this->is_time_exceeded() ) {
-            $unlisted = $this->scan_unlisted_code();
+            $known_files     = $has_checksums ? $checksums : array();
+            $suspicious_only = ! $has_checksums; // Without checksums, only report files with suspicious code
+            $extra_results   = $this->detect_extra_files( $plugin_dir, $known_files, 'plugin', $plugin_data['Name'], $suspicious_only );
 
-            $results['extra']      = array_merge( $results['extra'] ?? array(), $unlisted['extra'] );
-            $results['suspicious'] = array_merge( $results['suspicious'] ?? array(), $unlisted['suspicious'] );
-            $results['unverified'] = array_merge( $results['unverified'] ?? array(), $unlisted['unverified'] );
-            $results['errors']     = array_merge( $results['errors'] ?? array(), $unlisted['errors'] );
-
-            $results['unlisted_checked'] = ! $this->is_time_exceeded();
+            $results['extra']      = $extra_results['extra'];
+            $results['suspicious'] = $extra_results['suspicious'];
+            $results['errors']     = $extra_results['errors'] ?? array();
         }
 
         return $results;
@@ -6182,24 +6687,52 @@ class Vigilante_File_Integrity {
     }
 
     /**
+     * Seconds the checksums of a plugin are kept, from 4 to 7 days
+     *
+     * Always the same for a plugin and spread among them, so that they do not
+     * all run out, and are not all asked for again, in the same scan. Asking
+     * for them all took 42.9 seconds of a scan with 57 plugins, against 8.0
+     * with them kept (Testing, 4 Oct 2026). A week at most: whoever can write
+     * in the database can change them.
+     *
+     * @since 3.1.1
+     *
+     * @param string $slug Plugin slug.
+     * @return int
+     */
+    private static function plugin_checksums_ttl( $slug ) {
+        return 4 * DAY_IN_SECONDS + hexdec( substr( md5( $slug ), 0, 6 ) ) % ( 3 * DAY_IN_SECONDS + 1 );
+    }
+
+    /**
      * Get plugin checksums from WordPress.org
+     *
+     * Kept one copy per plugin, with the version it is of, so that a new
+     * version takes the place of the previous one (until 3.1.0 the version was
+     * part of the name, and each one stayed until it expired).
+     * plugin_checksums_cached says whether the last answer is the kept copy.
      *
      * @param string $slug    Plugin slug.
      * @param string $version Plugin version.
+     * @param bool   $fresh   Ask WordPress.org even with a copy kept (since 3.1.1).
      * @return array|WP_Error|string
      */
-    private function get_plugin_checksums( $slug, $version ) {
-        $cache_key = 'vigilante_plugin_checksums_' . md5( $slug . $version );
+    private function get_plugin_checksums( $slug, $version, $fresh = false ) {
+        $cache_key = 'vigilante_plugin_checksums_' . md5( $slug );
+
+        $this->plugin_checksums_cached = false;
 
         // During the post-update grace window, bypass the cache entirely so a
         // manifest cached while wp.org was still propagating the new version's
         // checksums can never be reused. Fetch fresh and do not write it back.
         $grace = $this->in_post_update_grace( 'plugin', $slug );
 
-        if ( ! $grace ) {
+        if ( ! $grace && ! $fresh ) {
             $cached = get_transient( $cache_key );
-            if ( false !== $cached ) {
-                return $cached;
+            if ( is_array( $cached ) && isset( $cached['version'], $cached['files'] ) && (string) $cached['version'] === (string) $version
+                && ( 'not_found' === $cached['files'] || ( is_array( $cached['files'] ) && $cached['files'] ) ) ) {
+                $this->plugin_checksums_cached = true;
+                return $cached['files'];
             }
         }
 
@@ -6218,8 +6751,18 @@ class Vigilante_File_Integrity {
         $status = wp_remote_retrieve_response_code( $response );
         if ( 404 === (int) $status ) {
             // Cache "not found" to avoid repeated requests (never during grace).
-            if ( ! $grace ) {
-                set_transient( $cache_key, 'not_found', HOUR_IN_SECONDS );
+            // Nor when the copy kept is being checked: in its place, the next
+            // scan would have nothing to compare with, and what this one found
+            // would be gone.
+            if ( ! $grace && ! $fresh ) {
+                set_transient(
+                    $cache_key,
+                    array(
+                        'version' => (string) $version,
+                        'files'   => 'not_found',
+                    ),
+                    DAY_IN_SECONDS
+                );
             }
             return 'not_found';
         }
@@ -6251,10 +6794,17 @@ class Vigilante_File_Integrity {
             );
         }
 
-        // Cache for 24 hours (never during grace, to avoid persisting a manifest
-        // wp.org may still be regenerating).
+        // Cache for 4 to 7 days (never during grace, to avoid persisting a
+        // manifest wp.org may still be regenerating).
         if ( ! $grace ) {
-            set_transient( $cache_key, $checksums, DAY_IN_SECONDS );
+            set_transient(
+                $cache_key,
+                array(
+                    'version' => (string) $version,
+                    'files'   => $checksums,
+                ),
+                self::plugin_checksums_ttl( $slug )
+            );
         }
 
         return $checksums;
@@ -6575,7 +7125,7 @@ class Vigilante_File_Integrity {
                 $file_path = $file->getPathname();
                 $basename  = basename( $file_path );
                 $extension = strtolower( pathinfo( $file_path, PATHINFO_EXTENSION ) );
-                $relative  = str_replace( ABSPATH, '', $file_path );
+                $relative  = self::without_prefix( $file_path, ABSPATH );
 
                 // Skip excluded paths
                 if ( $this->is_path_excluded( $file_path ) ) {
@@ -7865,7 +8415,76 @@ class Vigilante_File_Integrity {
     }
 
     /**
-     * Normalize a relative path for checksum-key comparison: forward slashes,
+     * Whether a backslash separates folders, as it does only on Windows
+     *
+     * A property, so the tests can run the code as on Windows.
+     *
+     * @since 3.1.1
+     * @var bool
+     */
+    private static $backslash_separates = '\\' === DIRECTORY_SEPARATOR;
+
+    /**
+     * A path with forward slashes between its folders
+     *
+     * Anywhere but on Windows a backslash is one more character of a name.
+     * Read as a separator, as until 3.1.0, it made one file pass for another,
+     * and that file was not looked at (fifth blind review of 3.1.1). So every
+     * real path goes through here or normal_path(), never through
+     * str_replace() or wp_normalize_path().
+     *
+     * @since 3.1.1
+     *
+     * @param string $path Path.
+     * @return string
+     */
+    private static function slashes( $path ) {
+        return self::$backslash_separates ? str_replace( '\\', '/', (string) $path ) : (string) $path;
+    }
+
+    /**
+     * A path without the folder it starts with
+     *
+     * Only from the start: until 3.1.0 str_replace() took the folder out
+     * wherever it was, so a file in folders that repeated the path of the
+     * site passed for another one, and was not looked at (sixth blind review
+     * of 3.1.1).
+     *
+     * @since 3.1.1
+     *
+     * @param string $path   Path.
+     * @param string $prefix Folder it may start with, with its last slash.
+     * @return string The same path when it does not start with that folder.
+     */
+    private static function without_prefix( $path, $prefix ) {
+        $path   = (string) $path;
+        $prefix = (string) $prefix;
+
+        return '' !== $prefix && 0 === strpos( $path, $prefix ) ? (string) substr( $path, strlen( $prefix ) ) : $path;
+    }
+
+    /**
+     * What wp_normalize_path() does, with a backslash read as slashes() reads it
+     *
+     * wp_normalize_path() makes it a separator on every system. Meanwhile it
+     * is kept as a null byte, which no path can have.
+     *
+     * @since 3.1.1
+     *
+     * @param string $path Path.
+     * @return string
+     */
+    private static function normal_path( $path ) {
+        if ( self::$backslash_separates ) {
+            return wp_normalize_path( $path );
+        }
+
+        return str_replace( "\0", '\\', wp_normalize_path( str_replace( '\\', "\0", (string) $path ) ) );
+    }
+
+    /**
+     * Normalize a relative path for checksum-key comparison: forward slashes
+     * (slashes()),
      * no doubled slashes, no leading "./" or "/". Case is preserved because
      * plugin and theme file systems are case-sensitive on most hosts.
      *
@@ -7873,7 +8492,7 @@ class Vigilante_File_Integrity {
      * @return string
      */
     private function normalize_rel_path( $path ) {
-        $path = str_replace( '\\', '/', $path );
+        $path = self::slashes( $path );
         $path = preg_replace( '#/+#', '/', $path );
         if ( 0 === strpos( $path, './' ) ) {
             $path = substr( $path, 2 );
@@ -7977,10 +8596,10 @@ class Vigilante_File_Integrity {
                 // A .htaccess, .user.ini or php.ini that is not part of the
                 // published copy is looked at for what it makes the server do.
                 if ( in_array( strtolower( basename( $file_path ) ), array( '.htaccess', '.user.ini', 'php.ini' ), true ) ) {
-                    $config_path = $this->normalize_rel_path( str_replace( str_replace( '\\', '/', $directory ) . '/', '', str_replace( '\\', '/', $file_path ) ) );
+                    $config_path = $this->normalize_rel_path( self::without_prefix( self::slashes( $file_path ), self::slashes( $directory ) . '/' ) );
 
                     if ( ! isset( $known_normalized[ $config_path ] ) && ! $this->is_path_excluded( $file_path ) ) {
-                        $config = self::server_config_finding( $file_path, str_replace( ABSPATH, '', $file_path ) );
+                        $config = self::server_config_finding( $file_path, self::without_prefix( $file_path, ABSPATH ) );
 
                         if ( $config ) {
                             $found[ $config['category'] ][] = $config['item'];
@@ -7996,9 +8615,9 @@ class Vigilante_File_Integrity {
 
                 // Get relative path within plugin/theme directory, normalized so
                 // path-shape quirks don't misclassify a known file as "extra".
-                $norm_path       = str_replace( '\\', '/', $file_path );
-                $norm_dir        = str_replace( '\\', '/', $directory );
-                $relative_to_dir = $this->normalize_rel_path( str_replace( $norm_dir . '/', '', $norm_path ) );
+                $norm_path       = self::slashes( $file_path );
+                $norm_dir        = self::slashes( $directory );
+                $relative_to_dir = $this->normalize_rel_path( self::without_prefix( $norm_path, $norm_dir . '/' ) );
 
                 // Skip if file is in the checksums (it's known)
                 if ( isset( $known_normalized[ $relative_to_dir ] ) ) {
@@ -8020,7 +8639,7 @@ class Vigilante_File_Integrity {
 
                 $found['php_files']++;
 
-                $relative = str_replace( ABSPATH, '', $file_path );
+                $relative = self::without_prefix( $file_path, ABSPATH );
 
                 // Check for suspicious content in extra files
                 // Use strict mode for plugins without checksums to avoid false positives
@@ -8374,6 +8993,24 @@ class Vigilante_File_Integrity {
     }
 
     /**
+     * What is said of an ignored file that there was no time to compare (P9)
+     *
+     * The one source of these texts, for the File Integrity tab, the results
+     * of a scan by hand and the email.
+     *
+     * @since 3.1.1
+     *
+     * @return array { string note, string label, string help }
+     */
+    public static function unchecked_texts() {
+        return array(
+            'note'  => __( 'Vigilant could not check whether it changed: there was not enough time to read it whole.', 'vigilante' ),
+            'label' => __( 'Still ignored', 'vigilante' ),
+            'help'  => __( '"Still ignored" means that the scan did not have time to read the whole file and see whether it changed since you ignored it. The smallest files are checked first. If it is very large and you do not need to watch it, add it to Excluded Paths: Vigilant will stop checking it.', 'vigilante' ),
+        );
+    }
+
+    /**
      * What a kind of finding usually is, and what to do about it
      *
      * The one source of the text shown next to the findings of a scan, so the
@@ -8482,6 +9119,12 @@ class Vigilante_File_Integrity {
                     'advice' => __( 'A PHP file, or a folder with PHP files, in wp-content or among the plugins or the themes, that WordPress does not list as a plugin, a theme or a drop-in. It does not show on the Plugins screen, and it can still be reached by its address. Some plugins keep a settings file there, WP Super Cache for one. If nothing you use explains it, look at what it contains.', 'vigilante' ),
                 );
 
+            case 'update_leftovers':
+                return array(
+                    'label'  => __( 'Update leftovers', 'vigilante' ),
+                    'advice' => __( 'WordPress unpacks updates here, keeps a copy of the previous version while it updates, and deletes it all when it finishes. What is left can be an update that was cut short, an old copy of a plugin, maybe with security flaws, or code that somebody put there. If no update is under way and you know where it comes from, delete it. If you do not, look at what it contains first.', 'vigilante' ),
+                );
+
             case 'suspicious_content':
                 return array(
                     'label'  => __( 'Hidden code in wp-content', 'vigilante' ),
@@ -8548,6 +9191,8 @@ class Vigilante_File_Integrity {
         $relative = $this->relative_path( $path );
 
         foreach ( $excluded as $exclude ) {
+            // What somebody typed, perhaps copied from Windows; the path it is
+            // compared with is the real one (relative_path()).
             $exclude = trim( trim( str_replace( '\\', '/', (string) $exclude ) ), '/' );
 
             if ( '' === $exclude ) {
@@ -8588,7 +9233,7 @@ class Vigilante_File_Integrity {
     }
 
     /**
-     * Path relative to the WordPress directory, with forward slashes
+     * Path relative to the WordPress directory, with forward slashes (slashes())
      *
      * @since 2.9.9
      *
@@ -8596,8 +9241,8 @@ class Vigilante_File_Integrity {
      * @return string
      */
     private function relative_path( $path ) {
-        $path = str_replace( '\\', '/', (string) $path );
-        $root = str_replace( '\\', '/', ABSPATH );
+        $path = self::slashes( $path );
+        $root = self::slashes( ABSPATH );
 
         if ( 0 === strpos( $path, $root ) ) {
             $path = substr( $path, strlen( $root ) );
@@ -8680,7 +9325,7 @@ class Vigilante_File_Integrity {
             return $items;
         }
 
-        return array_values(
+        $kept = array_values(
             array_filter(
                 $items,
                 function ( $item ) {
@@ -8719,13 +9364,23 @@ class Vigilante_File_Integrity {
                     if ( $this->is_ignored_version( $file ) ) {
                         return false;
                     }
-                    if ( '' !== $file && in_array( $file, (array) $this->ignored_files, true ) ) {
+                    if ( '' !== $file && in_array( $file, (array) $this->ignored_files, true ) && ! $this->is_unchecked( $file ) ) {
                         $this->ignored_changed[ $file ] = isset( $this->ignored_hashes[ $file ] ) ? (string) $this->ignored_hashes[ $file ] : '';
                     }
                     return true;
                 }
             )
         );
+
+        // Shown because there was no time to compare it, and still ignored:
+        // the next scan with time for it hides it again if it has not changed.
+        foreach ( $kept as $index => $item ) {
+            if ( is_array( $item ) && isset( $item['file'] ) && $this->is_unchecked( (string) $item['file'] ) ) {
+                $kept[ $index ]['ignored_unchecked'] = true;
+            }
+        }
+
+        return $kept;
     }
 
     /**
@@ -8796,8 +9451,28 @@ class Vigilante_File_Integrity {
      * @return bool
      */
     private function is_ignored_version( $file ) {
+        $recorded = $this->recorded_fingerprint( $file );
+
+        // Only a fingerprint that says what the file holds hides it. 'missing'
+        // or 'unreadable' recorded for a file the scan did find means the path
+        // did not resolve, and comparing those would hide it whatever it
+        // became (first blind review of 3.0.10). Nor does 'unchecked' hide it:
+        // there was no time to read the whole file, and its size or its date,
+        // which can be forged, do not say that it is the same one (3.1.1).
+        return self::is_content_fingerprint( $recorded ) && hash_equals( $recorded, $this->fingerprint_in_time( $file ) );
+    }
+
+    /**
+     * The fingerprint a path was ignored with
+     *
+     * @since 3.1.1
+     *
+     * @param string $file Path as the scan names it.
+     * @return string Empty when it is not ignored, or has none.
+     */
+    private function recorded_fingerprint( $file ) {
         if ( '' === $file || ! in_array( $file, (array) $this->ignored_files, true ) ) {
-            return false;
+            return '';
         }
 
         // Read only when a listed path is met: the class is built on every
@@ -8808,13 +9483,98 @@ class Vigilante_File_Integrity {
             $this->ignored_hashes = is_array( $hashes ) ? $hashes : array();
         }
 
-        $recorded = isset( $this->ignored_hashes[ $file ] ) ? (string) $this->ignored_hashes[ $file ] : '';
+        return isset( $this->ignored_hashes[ $file ] ) ? (string) $this->ignored_hashes[ $file ] : '';
+    }
 
-        // Only a fingerprint that says what the file holds hides it. 'missing'
-        // or 'unreadable' recorded for a file the scan did find means the path
-        // did not resolve, and comparing those would hide it whatever it
-        // became (first blind review of 3.0.10).
-        return self::is_content_fingerprint( $recorded ) && hash_equals( $recorded, $this->current_fingerprint( $file ) );
+    /**
+     * Forget the fingerprints taken before, and take those of the ignored files found
+     *
+     * The smallest files first, whatever list they are in, so that a huge one
+     * does not leave the rest unchecked. The size only decides the order.
+     *
+     * @since 3.1.1
+     *
+     * @param array[] $lists Lists of findings.
+     */
+    private function start_fingerprints( $lists = array() ) {
+        $this->fingerprints          = array();
+        $this->fingerprints_deadline = 0.0;
+
+        $sizes = array();
+
+        foreach ( $lists as $items ) {
+            foreach ( (array) $items as $item ) {
+                $file = is_array( $item ) && isset( $item['file'] ) ? (string) $item['file'] : '';
+
+                if ( isset( $sizes[ $file ] ) || ! self::is_content_fingerprint( $this->recorded_fingerprint( $file ) ) ) {
+                    continue;
+                }
+
+                $path = $this->absolute_from_finding( $file );
+
+                if ( '' !== $path && is_dir( $path ) ) {
+                    $sizes[ $file ] = self::IGNORED_FOLDER_MAX_BYTES;
+                } else {
+                    $sizes[ $file ] = '' !== $path && is_file( $path ) ? (int) filesize( $path ) : 0;
+                }
+            }
+        }
+
+        asort( $sizes );
+
+        foreach ( array_keys( $sizes ) as $file ) {
+            $this->fingerprint_in_time( (string) $file );
+        }
+    }
+
+    /**
+     * The fingerprint of a path, taken once and within the time for all of them
+     *
+     * @since 3.1.1
+     *
+     * @param string $file Path as the scan names it.
+     * @return string As current_fingerprint().
+     */
+    private function fingerprint_in_time( $file ) {
+        if ( ! isset( $this->fingerprints[ $file ] ) ) {
+            if ( $this->fingerprints_deadline <= 0 ) {
+                $this->fingerprints_deadline = microtime( true ) + $this->fingerprint_seconds();
+            }
+
+            $this->fingerprints[ $file ] = $this->current_fingerprint( $file, $this->fingerprints_deadline );
+        }
+
+        return $this->fingerprints[ $file ];
+    }
+
+    /**
+     * Whether there was no time to take the fingerprint of a path
+     *
+     * @since 3.1.1
+     *
+     * @param string $file Path as the scan names it.
+     * @return bool
+     */
+    private function is_unchecked( $file ) {
+        return isset( $this->fingerprints[ $file ] ) && 'unchecked' === $this->fingerprints[ $file ];
+    }
+
+    /**
+     * Seconds there are for the fingerprints
+     *
+     * FINGERPRINT_SECONDS, unless PHP stops the request before. Of what is
+     * left of it, all but FINGERPRINT_RESERVE, or half when that is more: with
+     * a limit of 30 seconds that cannot be raised, a scan that uses all its
+     * time leaves 10, and taking the reserve off would leave none.
+     *
+     * @since 3.1.1
+     *
+     * @return float
+     */
+    private function fingerprint_seconds() {
+        $left = $this->seconds_left_in_request();
+
+        return (float) max( 0, min( self::FINGERPRINT_SECONDS, max( $left / 2, $left - self::FINGERPRINT_RESERVE ) ) );
     }
 
     /**
@@ -8830,14 +9590,16 @@ class Vigilante_File_Integrity {
     }
 
     /**
-     * What a file or a folder is now: a SHA-256, or 'missing' or 'unreadable'
+     * What a file or a folder is now: a SHA-256, or 'missing', 'unreadable' or 'unchecked'
      *
      * @since 3.0.10
      *
-     * @param string $file Path as the scan names it.
+     * @param string $file     Path as the scan names it.
+     * @param float  $deadline When to stop, as microtime( true ) gives it; 0 for no limit. A file or a folder that
+     *                         cannot be read to the end by then is 'unchecked' (since 3.1.1).
      * @return string
      */
-    public function current_fingerprint( $file ) {
+    public function current_fingerprint( $file, $deadline = 0 ) {
         $path = $this->absolute_from_finding( $file );
 
         if ( '' === $path ) {
@@ -8845,16 +9607,59 @@ class Vigilante_File_Integrity {
         }
 
         if ( is_dir( $path ) ) {
-            return $this->folder_fingerprint( $path );
+            return $this->folder_fingerprint( $path, $deadline );
         }
 
         if ( ! is_file( $path ) ) {
             return 'missing';
         }
 
-        $hash = hash_file( 'sha256', $path );
+        return self::hash_until( $path, $deadline );
+    }
 
-        return false === $hash ? 'unreadable' : $hash;
+    /**
+     * SHA-256 of a whole file, if it can be read to the end in time
+     *
+     * @since 3.1.1
+     *
+     * @param string $path     Absolute path of the file.
+     * @param float  $deadline As current_fingerprint() takes it.
+     * @return string The SHA-256, 'unreadable' or 'unchecked'; never that of part of the file.
+     */
+    private static function hash_until( $path, $deadline ) {
+        if ( $deadline <= 0 ) {
+            $hash = hash_file( 'sha256', $path );
+
+            return false === $hash ? 'unreadable' : $hash;
+        }
+
+        if ( microtime( true ) >= $deadline ) {
+            return 'unchecked';
+        }
+
+        try {
+            $source  = new SplFileObject( $path, 'rb' );
+            $context = hash_init( 'sha256' );
+
+            while ( ! $source->eof() ) {
+                if ( microtime( true ) >= $deadline ) {
+                    return 'unchecked';
+                }
+
+                $piece = $source->fread( 1048576 );
+
+                if ( false === $piece ) {
+                    return 'unreadable';
+                }
+
+                hash_update( $context, $piece );
+            }
+
+            return hash_final( $context );
+        } catch ( Exception $e ) {
+            unset( $e );
+            return 'unreadable';
+        }
     }
 
     /**
@@ -8869,13 +9674,14 @@ class Vigilante_File_Integrity {
      *
      * @since 3.0.10
      *
-     * @param string $path Absolute path of the folder.
+     * @param string $path     Absolute path of the folder.
+     * @param float  $deadline As current_fingerprint() takes it (since 3.1.1).
      * @return string
      */
-    private function folder_fingerprint( $path ) {
+    private function folder_fingerprint( $path, $deadline = 0 ) {
         $lines = array();
         $bytes = 0;
-        $root  = trailingslashit( str_replace( '\\', '/', $path ) );
+        $root  = trailingslashit( self::slashes( $path ) );
 
         try {
             $walk = new RecursiveIteratorIterator(
@@ -8893,13 +9699,13 @@ class Vigilante_File_Integrity {
                     return 'unreadable';
                 }
 
-                $hash = hash_file( 'sha256', $entry->getPathname() );
+                $hash = self::hash_until( $entry->getPathname(), $deadline );
 
-                if ( false === $hash ) {
-                    return 'unreadable';
+                if ( ! self::is_content_fingerprint( $hash ) ) {
+                    return $hash;
                 }
 
-                $lines[] = substr( str_replace( '\\', '/', $entry->getPathname() ), strlen( $root ) ) . ' ' . $hash;
+                $lines[] = substr( self::slashes( $entry->getPathname() ), strlen( $root ) ) . ' ' . $hash;
             }
         } catch ( Exception $e ) {
             unset( $e );
@@ -8925,7 +9731,7 @@ class Vigilante_File_Integrity {
      * @return string Absolute path, or '' when it cannot be one.
      */
     private function absolute_from_finding( $file ) {
-        $file = str_replace( '\\', '/', (string) $file );
+        $file = self::slashes( $file );
 
         if ( '' === $file || preg_match( '#(^|/)\.\.(/|$)#', $file ) ) {
             return '';
@@ -8945,7 +9751,7 @@ class Vigilante_File_Integrity {
                     continue;
                 }
 
-                $root = trailingslashit( str_replace( '\\', '/', (string) $root ) );
+                $root = trailingslashit( self::slashes( $root ) );
 
                 if ( '/' !== $root && 0 === strpos( $file, $root ) ) {
                     return $file;
@@ -8994,9 +9800,10 @@ class Vigilante_File_Integrity {
      *
      * Backward compatible with old notify_on_changes boolean.
      *
-     * @param array $results Scan results.
+     * @param array      $results Scan results, as they are stored and shown.
+     * @param array|null $found   The same with the real names, to tell what is new (since 3.1.1); null for $results.
      */
-    private function maybe_send_notification( $results ) {
+    private function maybe_send_notification( $results, $found = null ) {
         $options = is_array( $this->options ) ? $this->options : array();
 
         // Closed/removed plugins (excluding ignored slugs) travel in this
@@ -9015,7 +9822,7 @@ class Vigilante_File_Integrity {
         // whatever the level below says. A scan with nothing to report goes
         // through as well, so that what was reported is forgotten.
         if ( ! empty( $options['instant_alert'] ) ) {
-            $this->send_new_findings( $results, 'all', $closed_plugins );
+            $this->send_new_findings( $results, 'all', $closed_plugins, $found );
             return;
         }
 
@@ -9043,7 +9850,7 @@ class Vigilante_File_Integrity {
         // plugins as serious. A scan with nothing to send at this level still
         // goes through send_new_findings(), which then forgets what it had
         // reported, so a finding that goes away and comes back is new again.
-        $this->send_new_findings( $results, $notify_level, $closed_plugins );
+        $this->send_new_findings( $results, $notify_level, $closed_plugins, $found );
     }
 
     /**
@@ -9070,9 +9877,10 @@ class Vigilante_File_Integrity {
      * @param array  $results        Scan results.
      * @param string $notify_level   'all' or 'suspicious_only'.
      * @param array  $closed_plugins Closed plugins, keyed by slug.
+     * @param array|null $found      The results with the real names of the files (since 3.1.1); null for $results.
      */
-    private function send_new_findings( $results, $notify_level, $closed_plugins ) {
-        $keys = $this->notification_keys( $results, $closed_plugins, 'all' === $notify_level );
+    private function send_new_findings( $results, $notify_level, $closed_plugins, $found = null ) {
+        $keys = $this->notification_keys( $found ?? $results, $closed_plugins, 'all' === $notify_level );
         $told = get_option( self::NOTIFIED_OPTION, array() );
         $told = is_array( $told ) ? $told : array();
 
@@ -9131,7 +9939,10 @@ class Vigilante_File_Integrity {
                 continue;
             }
 
-            $keys[ $config ? 'config' : 'modified' ][] = md5( 'modified|' . $type . '|' . (string) ( $item['file'] ?? '' ) . '|' . (string) ( $item['actual_hash'] ?? '' ) );
+            // Not the same news as a change that was confirmed (3.1.1).
+            $unchecked = empty( $item['ignored_unchecked'] ) ? '' : '|unchecked';
+
+            $keys[ $config ? 'config' : 'modified' ][] = md5( 'modified|' . $type . '|' . (string) ( $item['file'] ?? '' ) . '|' . (string) ( $item['actual_hash'] ?? '' ) . $unchecked );
         }
 
         foreach ( (array) $closed_plugins as $slug => $info ) {
@@ -9157,6 +9968,10 @@ class Vigilante_File_Integrity {
                 // which cannot be set back the way the date can.
                 if ( '' !== $file && is_file( $path ) ) {
                     $state = filesize( $path ) <= MB_IN_BYTES ? (string) md5_file( $path ) : filesize( $path ) . ':' . filemtime( $path ) . ':' . filectime( $path );
+                }
+
+                if ( is_array( $item ) && ! empty( $item['ignored_unchecked'] ) ) {
+                    $state .= '|unchecked';
                 }
 
                 $keys[ $bucket ][] = md5( $bucket . '|' . $type . '|' . $file . '|' . $state );
@@ -9549,6 +10364,14 @@ class Vigilante_File_Integrity {
             if ( $show_reason && ! empty( $reason ) ) {
                 $html .= '<tr>';
                 $html .= '<td style="padding:0 0 8px 12px;color:#787c82;font-size:11px;font-style:italic;">' . esc_html( $reason ) . '</td>';
+                $html .= '</tr>';
+            }
+
+            // In every section, also where the reason is not shown.
+            if ( is_array( $file ) && ! empty( $file['ignored_unchecked'] ) ) {
+                $texts = self::unchecked_texts();
+                $html .= '<tr>';
+                $html .= '<td style="padding:0 0 8px 12px;color:#787c82;font-size:11px;">' . esc_html( $texts['label'] . '. ' . $texts['note'] ) . '</td>';
                 $html .= '</tr>';
             }
         }

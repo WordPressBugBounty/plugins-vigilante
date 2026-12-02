@@ -614,17 +614,198 @@ class Vigilante_Security_Analyzer {
     }
 
     /**
-     * Weekly cron handler — run a full scan and email the admin when the score
-     * has dropped by >= REGRESSION_THRESHOLD points vs the previous history entry,
-     * or when new critical failures appeared.
+     * Hook of the weekly scan, and of its retries on a network
+     *
+     * @since 3.1.1
      */
-    public function cron_weekly_scan() {
+    const WEEKLY_HOOK = 'vigilante_analyzer_weekly_scan';
+
+    /**
+     * Lock that keeps the weekly scans of a network one at a time
+     *
+     * A row of the options table of the main site, whatever site takes it.
+     *
+     * @since 3.1.1
+     */
+    const NETWORK_LOCK = 'vigilante_weekly_scan_lock';
+
+    /**
+     * Seconds after which the lock counts as left behind by a dead process
+     *
+     * Far longer than a scan: its 14 requests or so wait 4 seconds each at most.
+     *
+     * @since 3.1.1
+     */
+    const NETWORK_LOCK_TIMEOUT = 600;
+
+    /**
+     * Times a site tries its weekly scan again while another one is running
+     *
+     * @since 3.1.1
+     */
+    const WEEKLY_RETRIES = 5;
+
+    /**
+     * Take the network lock of the weekly scans
+     *
+     * Not with Vigilante_Settings::acquire_option_lock(), which writes in the
+     * table of the current site, so each site would have its own, and whose
+     * release does not look at who holds it. Not in wp_sitemeta either: its
+     * meta_key has no unique index, and INSERT IGNORE would never be refused.
+     *
+     * @since 3.1.1
+     *
+     * @return string Value that releases it, or empty when another scan holds it.
+     */
+    private static function take_network_lock() {
+        global $wpdb;
+
+        $table = $wpdb->get_blog_prefix( get_main_site_id( get_main_network_id() ) ) . 'options';
+        $mine  = time() . ':' . wp_generate_password( 20, false, false );
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- an atomic lock needs INSERT IGNORE, as in WP_Upgrader::create_lock().
+        if ( $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO %i ( option_name, option_value, autoload ) VALUES ( %s, %s, 'no' )", $table, self::NETWORK_LOCK, $mine ) ) ) {
+            return $mine;
+        }
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- the lock as stored right now.
+        $held = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $table, self::NETWORK_LOCK ) );
+
+        if ( null === $held || ( time() - (int) $held ) < self::NETWORK_LOCK_TIMEOUT ) {
+            return '';
+        }
+
+        // Left behind: only the value that was read is removed, and only one
+        // process wins the insert that follows.
+        self::release_network_lock( $held );
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- same atomic insert as above.
+        return $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO %i ( option_name, option_value, autoload ) VALUES ( %s, %s, 'no' )", $table, self::NETWORK_LOCK, $mine ) ) ? $mine : '';
+    }
+
+    /**
+     * Release the network lock, if it still holds this value
+     *
+     * @since 3.1.1
+     *
+     * @param string $value What take_network_lock() gave.
+     */
+    private static function release_network_lock( $value ) {
+        global $wpdb;
+
+        $table = $wpdb->get_blog_prefix( get_main_site_id( get_main_network_id() ) ) . 'options';
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- removes the row of take_network_lock().
+        $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE option_name = %s AND option_value = %s', $table, self::NETWORK_LOCK, $value ) );
+    }
+
+    /**
+     * Leave the weekly scan for later, because another site is running its own
+     *
+     * The same hook with the number of the attempt as its argument, so
+     * wp_next_scheduled() with no arguments still finds the weekly event and
+     * nothing else. Later each time, and spread by the site ID over 5 minutes:
+     * 37 seconds apart for two sites in a row, and not one, because the sites
+     * that find the lock taken together would meet again.
+     *
+     * @since 3.1.1
+     *
+     * @param int $attempt Attempt that found the lock taken; 0 is the weekly event.
+     * @return bool Whether there is another attempt.
+     */
+    private static function schedule_weekly_retry( $attempt ) {
+        $next = (int) $attempt + 1;
+
+        if ( $next > self::WEEKLY_RETRIES ) {
+            return false;
+        }
+
+        if ( ! wp_next_scheduled( self::WEEKLY_HOOK, array( $next ) ) ) {
+            wp_schedule_single_event( time() + $next * 5 * MINUTE_IN_SECONDS + ( get_current_blog_id() * 37 ) % 300, self::WEEKLY_HOOK, array( $next ) );
+        }
+
+        return true;
+    }
+
+    /**
+     * Weekly cron handler, one scan at a time on a network
+     *
+     * The requests of a scan are answered by the same PHP processes that run
+     * the crons. With 2 processes and the scans of two sites at once, nobody
+     * was left to answer: each request waited until it gave up, and the whole
+     * network waited up to 42 seconds (measured on 1 Dec 2026). On its own, a
+     * scan took 0.4 seconds. Site Health, which belongs to WordPress, also
+     * asks its own site and does not know about this lock, so this makes the
+     * wait less likely and does not rule it out.
+     *
+     * @since 3.1.1 One at a time on a network, with retries.
+     *
+     * @param int $attempt 0 for the weekly event, or the number of the retry.
+     */
+    public function cron_weekly_scan( $attempt = 0 ) {
+        $attempt = (int) $attempt;
+
+        // It can have been switched off since the retry was scheduled.
+        if ( $attempt > 0 && ! $this->weekly_scan_enabled() ) {
+            return;
+        }
+
+        if ( ! is_multisite() ) {
+            $this->weekly_scan();
+            return;
+        }
+
+        $lock = self::take_network_lock();
+
+        if ( '' === $lock ) {
+            if ( ! self::schedule_weekly_retry( $attempt ) && $this->activity_log ) {
+                $this->activity_log->log(
+                    'system',
+                    'weekly_scan_left',
+                    sprintf(
+                        /* translators: %d: number of times it tried */
+                        __( 'The weekly Security Check of this site is left for next week: each of the %d times it tried, another site of the network was running its own.', 'vigilante' ),
+                        self::WEEKLY_RETRIES + 1
+                    ),
+                    array( 'attempts' => self::WEEKLY_RETRIES + 1 ),
+                    'warning'
+                );
+            }
+            return;
+        }
+
+        try {
+            $this->weekly_scan();
+        } finally {
+            self::release_network_lock( $lock );
+        }
+    }
+
+    /**
+     * Whether the weekly scan is on: it is, unless it was switched off
+     *
+     * @since 3.1.1
+     *
+     * @return bool
+     */
+    private function weekly_scan_enabled() {
+        $analyzer_settings = (array) $this->settings->get_section( 'security_analyzer' );
+
+        return ! isset( $analyzer_settings['weekly_scan_enabled'] ) || ! empty( $analyzer_settings['weekly_scan_enabled'] );
+    }
+
+    /**
+     * Run a full scan and email the admin when the score has dropped by
+     * >= REGRESSION_THRESHOLD points vs the previous history entry, or when new
+     * critical failures appeared.
+     */
+    private function weekly_scan() {
         $previous = $this->get_last_scan();
         $report   = $this->run_scan( 'all' );
 
         // Bail if notifications aren't wanted.
         $analyzer_settings = (array) $this->settings->get_section( 'security_analyzer' );
-        $weekly_enabled    = ! isset( $analyzer_settings['weekly_scan_enabled'] ) || ! empty( $analyzer_settings['weekly_scan_enabled'] );
+        $weekly_enabled    = $this->weekly_scan_enabled();
         $email_enabled     = ! empty( $analyzer_settings['email_on_regression'] );
 
         if ( ! $weekly_enabled || ! $email_enabled ) {

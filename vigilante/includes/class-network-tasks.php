@@ -71,6 +71,23 @@ class Vigilante_Network_Tasks {
     const BATCH = 50;
 
     /**
+     * Seconds to wait after a 429 before asking the same site again
+     *
+     * Longer than the block of the rate limit in its usual settings (5 minutes,
+     * 10 in the strict ones) and in Under Attack mode (15).
+     *
+     * @since 3.1.1
+     */
+    const LIMITED_WAIT = 1200;
+
+    /**
+     * Times a site is asked for its copy of the 404 page while it answers 429
+     *
+     * @since 3.1.1
+     */
+    const LIMITED_TRIES = 3;
+
+    /**
      * Tasks only the main site schedules on a network that works as one
      *
      * The weekly Security Check is not here: it stays on each site.
@@ -82,6 +99,30 @@ class Vigilante_Network_Tasks {
         'vigilante_file_integrity_scan',
         'vigilante_password_expiry_reminder',
     );
+
+    /**
+     * Activity log of the plugin
+     *
+     * @since 3.1.1
+     *
+     * @var Vigilante_Activity_Log|null
+     */
+    private static $activity_log = null;
+
+    /**
+     * Give the pass the activity log of the plugin
+     *
+     * A second Vigilante_Activity_Log would register its hooks again, and what
+     * came later in the same request, like the automatic updates of a cron
+     * run, would be logged twice.
+     *
+     * @since 3.1.1
+     *
+     * @param Vigilante_Activity_Log $activity_log Activity log.
+     */
+    public static function set_activity_log( $activity_log ) {
+        self::$activity_log = $activity_log;
+    }
 
     /**
      * Hook what carries on a pass
@@ -189,11 +230,125 @@ class Vigilante_Network_Tasks {
     }
 
     /**
+     * Schedule the event that carries on the pass, unless it already is
+     *
+     * @since 3.1.1
+     *
+     * @param int $seconds From now.
+     */
+    private static function schedule_next_run( $seconds ) {
+        if ( ! wp_next_scheduled( self::CONTINUE_HOOK ) ) {
+            wp_schedule_single_event( time() + $seconds, self::CONTINUE_HOOK );
+        }
+    }
+
+    /**
+     * Copies of the 404 page one run may ask for, up to the site it is on
+     *
+     * Every copy is a request from the address of the server, and on a network
+     * the rate limit counts an address for all the sites and blocks it on all
+     * of them. With no limit here, a pass over 203 sites asked for 134 copies
+     * in 7 seconds and Vigilant blocked its own server for 5 minutes (measured
+     * on 1 Dec 2026): the last sites got no copy, and that server could not
+     * have started any scheduled task either. A quarter of the limit leaves
+     * room for the other requests of the server to itself. Runs are a minute
+     * apart, which is the window of the limit. The address of the server is
+     * not exempted instead: behind a proxy that does not pass the address of
+     * the visitor, it can be the address of every visitor.
+     *
+     * @since 3.1.1
+     *
+     * @param Vigilante_Settings $settings Settings of the current site, the one that counts the request.
+     * @return int
+     */
+    private static function copies_per_run( $settings ) {
+        $firewall = (array) $settings->get_section( 'firewall' );
+        $limit    = isset( $firewall['rate_limiting'] ) && is_array( $firewall['rate_limiting'] ) ? $firewall['rate_limiting'] : array();
+
+        if ( ! $settings->is_module_enabled( 'firewall' ) || empty( $limit['enabled'] ) ) {
+            return PHP_INT_MAX;
+        }
+
+        // The filter Vigilante_Firewall::check_rate_limit() applies. Under
+        // Attack mode lowers the limit with it, and on a network that works as
+        // one, the only kind with a pass, the mode is on for every site.
+        $requests = absint( apply_filters( 'vigilante_rate_limit_requests', absint( $limit['requests_per_minute'] ?? 0 ) ) );
+
+        return max( 1, (int) floor( $requests / 4 ) );
+    }
+
+    /**
+     * Note a 429 in the state of the pass, and say whether to wait and ask again
+     *
+     * The same site is asked up to LIMITED_TRIES times, so one that always
+     * answers 429 does not stop the pass. When the next one asked answers 429
+     * as well, the block is of the server and not of a site: the rest of the
+     * pass asks for no more copies, because waiting for each site would leave
+     * the cleanup of the others undone for days. The next pass asks again.
+     *
+     * @since 3.1.1
+     *
+     * @param array $state   State of the pass, by reference.
+     * @param int   $blog_id Site that answered 429.
+     * @return bool True to stop here and ask this site again later.
+     */
+    private static function wait_after_limit( &$state, $blog_id ) {
+        if ( ! empty( $state['gave_up'] ) ) {
+            $state['no_copies'] = true;
+
+            if ( self::$activity_log ) {
+                self::$activity_log->log(
+                    'system',
+                    'network_copies_stopped',
+                    __( 'The network maintenance stopped asking for copies of the 404 page, because two sites in a row answered "too many requests" (429). The address of this server may be blocked. The cleanup of the sites goes on, and the next maintenance will ask for the copies again.', 'vigilante' ),
+                    array( 'site_id' => $blog_id ),
+                    'warning'
+                );
+            }
+
+            return false;
+        }
+
+        $same           = isset( $state['limited_site'] ) && (int) $state['limited_site'] === $blog_id;
+        $state['tries'] = $same ? (int) $state['tries'] + 1 : 1;
+
+        $state['limited_site'] = $blog_id;
+
+        if ( $state['tries'] >= self::LIMITED_TRIES ) {
+            $state['gave_up'] = true;
+
+            if ( self::$activity_log ) {
+                self::$activity_log->log(
+                    'system',
+                    'network_copy_skipped',
+                    sprintf(
+                        /* translators: 1: address of a site of the network, 2: number of times */
+                        __( 'The network maintenance could not renew the copy of the 404 page of %1$s: it answered "too many requests" (429) %2$d times. It goes on with the next site.', 'vigilante' ),
+                        get_home_url( $blog_id ),
+                        (int) $state['tries']
+                    ),
+                    array( 'site_id' => $blog_id ),
+                    'warning'
+                );
+            }
+
+            return false;
+        }
+
+        $state['wait_until'] = time() + self::LIMITED_WAIT;
+        return true;
+    }
+
+    /**
      * Go through the sites, from the cursor, for about the time given
+     *
+     * A run also ends when it has asked for all the copies of the 404 page it
+     * may ask for (copies_per_run()), and when a site answers one of them with
+     * a 429: that site stays next, and is asked again after LIMITED_WAIT.
      *
      * @since 3.1.0
      *
-     * @param float $seconds Seconds of work, 0 for no limit.
+     * @param float $seconds Seconds of work, 0 for no limit. The copies have theirs in any case.
      * @return string
      */
     private static function run( $seconds ) {
@@ -209,6 +364,16 @@ class Vigilante_Network_Tasks {
                 return 'done';
             }
 
+            // The daily maintenance can call before the wait is over.
+            $wait = isset( $state['wait_until'] ) ? (int) $state['wait_until'] - time() : 0;
+            if ( $wait > 0 ) {
+                self::schedule_next_run( $wait );
+                return 'partial';
+            }
+            unset( $state['wait_until'] );
+
+            $copies = 0;
+
             while ( true ) {
                 $ids = self::next_sites( (int) $state['cursor'], self::BATCH );
 
@@ -220,16 +385,33 @@ class Vigilante_Network_Tasks {
                         continue;
                     }
 
-                    self::site_work( $blog_id );
+                    $answer = self::site_work( $blog_id, $copies, empty( $state['no_copies'] ) );
+
+                    if ( 'full' === $answer ) {
+                        self::save_state( $state );
+                        self::schedule_next_run( MINUTE_IN_SECONDS );
+                        return 'partial';
+                    }
+
+                    if ( 'limited' === $answer ) {
+                        ++$copies;
+                        if ( self::wait_after_limit( $state, $blog_id ) ) {
+                            self::save_state( $state );
+                            self::schedule_next_run( self::LIMITED_WAIT );
+                            return 'partial';
+                        }
+                    } elseif ( 'asked' === $answer ) {
+                        ++$copies;
+                        unset( $state['gave_up'] );
+                    }
+
                     $state['cursor'] = $blog_id;
                     $state['sites']  = (int) $state['sites'] + 1;
                     $moved           = true;
 
                     if ( $deadline && microtime( true ) > $deadline ) {
                         self::save_state( $state );
-                        if ( ! wp_next_scheduled( self::CONTINUE_HOOK ) ) {
-                            wp_schedule_single_event( time() + MINUTE_IN_SECONDS, self::CONTINUE_HOOK );
-                        }
+                        self::schedule_next_run( MINUTE_IN_SECONDS );
                         return 'partial';
                     }
                 }
@@ -313,7 +495,9 @@ class Vigilante_Network_Tasks {
             return false;
         }
 
-        $sitewide = get_site_option( 'active_sitewide_plugins', array() );
+        // The network of that site, which is not always the current one.
+        $site     = get_site();
+        $sitewide = get_network_option( $site instanceof WP_Site ? (int) $site->network_id : null, 'active_sitewide_plugins', array() );
         if ( is_array( $sitewide ) && isset( $sitewide[ VIGILANTE_PLUGIN_BASENAME ] ) ) {
             return true;
         }
@@ -326,16 +510,42 @@ class Vigilante_Network_Tasks {
      *
      * @since 3.1.0
      *
-     * @param int $blog_id Site.
+     * @param int  $blog_id Site.
+     * @param int  $copies  Copies of the 404 page this run has already asked for (since 3.1.1).
+     * @param bool $ask     Whether to ask for the copy of this site, if it needs one (since 3.1.1).
+     * @return string 'full' when the site needs a copy and the run may ask for no more: nothing was done, and the site
+     *                is the first of the next run. Otherwise its work is done, and this is what came of the copy:
+     *                'done', not asked for; 'asked'; or 'limited', answered with a 429 (since 3.1.1).
      */
-    private static function site_work( $blog_id ) {
+    private static function site_work( $blog_id, $copies = 0, $ask = true ) {
+        $answer = 'done';
+
         switch_to_blog( $blog_id );
 
         try {
             Vigilante_Settings::flush_stored_cache();
-            self::drop_subsite_tasks();
 
             $settings = new Vigilante_Settings();
+
+            // The copy of the 404 page the hidden login serves, which changes
+            // with the theme and expires after a week (B107, and Albert
+            // Calzada's finding of 31 Oct 2026: on the subsites only their own
+            // cron renewed it).
+            // A subsite whose login screen is closed serves it too, with no
+            // custom login URL of its own (3.1.0). Where Vigilant does not run,
+            // nothing serves the copy or reads the header that keeps the
+            // request from starting the tasks of the site (3.1.1).
+            $login      = $settings->get_section( 'login_security' );
+            $needs_copy = $ask && self::vigilant_runs_here() && method_exists( 'Vigilante_Login_Security', 'capture_not_found_copy' )
+                && ( ( $settings->is_module_enabled( 'login_security' ) && ! empty( $login['custom_login_url'] ) )
+                    || ( method_exists( 'Vigilante_Login_Security', 'subsite_login_closed' ) && Vigilante_Login_Security::subsite_login_closed( $blog_id ) ) );
+
+            if ( $needs_copy && $copies >= self::copies_per_run( $settings ) ) {
+                return 'full';
+            }
+
+            self::drop_subsite_tasks();
+
             $database = new Vigilante_Database();
 
             // A site where Vigilant never loaded has no tables to clean.
@@ -345,17 +555,9 @@ class Vigilante_Network_Tasks {
                 $database->cleanup_expired_trusted_devices();
             }
 
-            // The copy of the 404 page the hidden login serves, which changes
-            // with the theme and expires after a week (B107, and Albert
-            // Calzada's finding of 31 Oct 2026: on the subsites only their own
-            // cron renewed it).
-            // A subsite whose login screen is closed serves it too, with no
-            // custom login URL of its own (3.1.0).
-            $login = $settings->get_section( 'login_security' );
-            if ( method_exists( 'Vigilante_Login_Security', 'capture_not_found_copy' )
-                && ( ( $settings->is_module_enabled( 'login_security' ) && ! empty( $login['custom_login_url'] ) )
-                    || ( method_exists( 'Vigilante_Login_Security', 'subsite_login_closed' ) && Vigilante_Login_Security::subsite_login_closed( $blog_id ) ) ) ) {
+            if ( $needs_copy ) {
                 Vigilante_Login_Security::capture_not_found_copy();
+                $answer = method_exists( 'Vigilante_Login_Security', 'capture_was_limited' ) && Vigilante_Login_Security::capture_was_limited() ? 'limited' : 'asked';
             }
 
             self::align_weekly_check( $settings );
@@ -363,5 +565,7 @@ class Vigilante_Network_Tasks {
             restore_current_blog();
             Vigilante_Settings::flush_stored_cache();
         }
+
+        return $answer;
     }
 }
