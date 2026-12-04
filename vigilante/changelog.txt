@@ -3,6 +3,31 @@ Vigilant — Full changelog
 For each release, see the entries below. The latest version is always at the top.
 The current release notes also live in readme.txt under "== Changelog ==".
 
+= 3.2.0 =
+REST API Security switches for AyudaWP plugins, on, and AAWP, off. A guide to move to HTTPS, and network settings that look disabled on subsites. Fixes protected REST routes reached in capitals, redirects behind HTTPS proxies, expired passwords over REST and two-factor logins seen as failed.
+
+* New: REST API Security lets visitors reach the public routes of AI Share & Summarize and Terms & Conditions Consent Log in every mode, with the AyudaWP plugins switch, on by default. The other routes of those plugins stay closed.
+* New: REST API Security has an AAWP switch, off by default, for its country route. Its note says that anyone can call that route and that each call can make requests from your server to geolocation services.
+* New: Security Headers shows the four steps to move the site to HTTPS, in order and each with its state: certificate, site address, redirection and HSTS. While the site address starts with http://, the HSTS setting says it waits for step 2 and links to it.
+* Improved: on a site of a network, the settings that the network decides look disabled: lighter fields, grey labels and grey switches. A tab with nothing to change on that site is dimmed too, and says why.
+* Improved: File Integrity emails again about a folder it already reported, such as an updates folder with PHP left in it, when a PHP file in it is added or changes. Ignored folders stay quiet while they do not change.
+* Improved: when the database does not accept the result of a scan, Run Scan says so instead of Scan completed. The notice about overdue scans and Security Check mention the database too.
+* Improved: when time runs out in the updates folder, the warning says not to add it to Excluded Paths, because updates leave their files there.
+* Improved: the descriptions of Redirect HTTP to HTTPS and Enable CSP are one sentence each, and the first says it stays as a backup if the server or CDN already forces HTTPS.
+* Fix: Redirect HTTP to HTTPS looped for ever behind a proxy that ends HTTPS and reaches the server over http, such as Cloudflare in Flexible mode. Vigilant now reads X-Forwarded-Proto, but only when it comes from Trusted proxy IPs, from Cloudflare or, with no list, from the site's own network. Behind such a proxy, upgrade-insecure-requests and the mixed content fixes also run now.
+* Fix: the rules in .htaccess kept upgrade-insecure-requests, or kept it out, when the site address moved between http and https without saving Security Headers. The dashboard of an administrator now notices the change and rewrites the block, at most once an hour.
+* Fix: when the server ran the scheduled tasks from the command line, as cPanel often does, the weekly Security Check said HTTPS is not active on sites served over HTTPS, and skipped the mixed content and FORCE_SSL_ADMIN checks. It now reads HTTPS from the site address, so the weekly check and Scan now give the same result, the FORCE_SSL_ADMIN warning included.
+* Fix: an account with an expired password could use the REST API when another plugin, such as a JWT or OAuth plugin, had already accepted the request.
+* Fix: in the Selective mode of REST API Security, a visitor reached a route of the protected list by writing it in capitals, such as /wp-json/WP/V2/COMMENTS for /wp/v2/comments, because WordPress finds routes regardless of case. The protected list and the public list of that mode now ignore case too.
+* Fix: with two-factor authentication on, every correct password reached other plugins as a failed login: WP Hide, for one, emailed a Login failed warning, and lockout plugins counted it. On the login screen, Vigilant now goes straight to the code form. From other login forms, such as WooCommerce My Account, nothing changes.
+* Fix: on a network installed in subdirectories, opening the login screen while already logged in asked for the code again, and with codes by email it sent a new one.
+* Fix: with two-factor authentication on and another plugin that moves the login page, such as a membership plugin, a wrong or expired code sent the user to that page, which shows neither the code field nor the reason. Every step of the code now comes back to the WordPress login screen.
+* Fix: coming back to the login screen after a session ran out, or reloading it, counted as a failed login for that address, so an administrator could lock themselves out. With Hide login errors on, it also said Invalid username or password instead of Please log in again.
+* Fix: Clear Previous Results forgot what the updates folders held, so the next scan showed Good job! with the PHP files still there.
+* Fix: on a site of a network that has not moved to network settings, File Integrity did not see an automatic update in progress and could report its files as left behind.
+* Fix: with database tables in latin1 and a utf8mb4 connection, a file name with characters latin1 lacks made the scan results unreadable. Those characters are now stored as codes.
+* Fix: a missing full stop in the recommendation about users who show their login name as display name.
+
 = 3.1.1 =
 Faster file scans, lighter maintenance on large networks, and the PHP security release of November 2026 in Security Check. Fixes scan results that were not stored.
 

@@ -17,8 +17,18 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * SSL/TLS checks.
  *
- * Fast checks: is_ssl(), constants, settings.
+ * Fast checks: the stored WordPress addresses, constants, settings.
  * Slow checks: cert parsing, HTTP redirect probe, mixed content regex.
+ *
+ * Whether the site uses HTTPS is read from the stored addresses, not from
+ * is_ssl() alone (B162, 3.2.0). is_ssl() describes the request the scan runs
+ * in, and the weekly scan often runs from a system cron on the command line,
+ * where it is always false: an HTTPS site read as "HTTPS is not active" and
+ * the two checks that depend on it were skipped. site_url() does not help
+ * there either, because with no scheme it takes it from is_ssl()
+ * (wp-includes/link-template.php:3933-3934 in 7.1.5; WP-CLI filters it back
+ * to the stored option, a plain php wp-cron.php does not). Same reasoning as
+ * Vigilante_Security_Headers::site_address_is_https().
  */
 class Vigilante_SA_Category_SSL {
 
@@ -60,10 +70,12 @@ class Vigilante_SA_Category_SSL {
     }
 
     private function check_ssl_present() {
-        $has_ssl  = is_ssl();
-        $home_url = (string) get_option( 'home' );
-        $site_url = (string) get_option( 'siteurl' );
-        $urls_ok  = 0 === strpos( $home_url, 'https://' ) && 0 === strpos( $site_url, 'https://' );
+        $home_https = 0 === strpos( (string) get_option( 'home' ), 'https://' );
+        $site_https = 0 === strpos( (string) get_option( 'siteurl' ), 'https://' );
+        // A request served over HTTPS with addresses still on http:// is the
+        // half-configured case below, as before. Without that request (cron,
+        // WP-CLI) one https:// address is enough to know HTTPS is in use.
+        $in_use = is_ssl() || $home_https || $site_https;
 
         $args = array(
             'id'       => 'ssl_present',
@@ -73,11 +85,11 @@ class Vigilante_SA_Category_SSL {
             'fix_link' => Vigilante_SA_Helpers::build_fix_url( 'headers', 'vigilante-section-headers-force-https' ),
         );
 
-        if ( $has_ssl && $urls_ok ) {
+        if ( $home_https && $site_https ) {
             $args['detail'] = __( 'Site uses HTTPS; both home and siteurl URLs start with https://.', 'vigilante' );
             return Vigilante_SA_Check_Result::pass( $args );
         }
-        if ( $has_ssl && ! $urls_ok ) {
+        if ( $in_use ) {
             $args['detail'] = __( 'HTTPS is active but one of the WordPress URLs (home/siteurl) still uses http://. Update them under Settings → General.', 'vigilante' );
             return Vigilante_SA_Check_Result::warn( $args );
         }
@@ -257,8 +269,12 @@ class Vigilante_SA_Category_SSL {
             return Vigilante_SA_Check_Result::skip( $args );
         }
 
-        // Count http:// occurrences in src/href attributes on HTTPS pages only.
-        if ( ! is_ssl() ) {
+        // Count http:// occurrences in src/href attributes on HTTPS pages only:
+        // the page probe_home() fetched, which is home_url( '/' ). Its scheme
+        // comes from the stored address when the scan is not an HTTPS request
+        // (link-template.php:3471-3476 in 7.1.5), so a cron run judges the
+        // same page as the dashboard button (B162).
+        if ( 0 !== strpos( home_url( '/' ), 'https://' ) ) {
             $args['detail'] = __( 'HTTPS is not active yet, so mixed content cannot be evaluated.', 'vigilante' );
             return Vigilante_SA_Check_Result::skip( $args );
         }
@@ -351,7 +367,9 @@ class Vigilante_SA_Category_SSL {
             return Vigilante_SA_Check_Result::pass( $args );
         }
 
-        if ( ! is_ssl() ) {
+        // The admin lives under siteurl. Read from the option, not site_url(),
+        // which takes its scheme from is_ssl() and is http:// in a cron run (B162).
+        if ( ! is_ssl() && 0 !== strpos( (string) get_option( 'siteurl' ), 'https://' ) ) {
             $args['detail'] = __( 'HTTPS is not active yet, so enforcing SSL for the admin area is not applicable.', 'vigilante' );
             return Vigilante_SA_Check_Result::skip( $args );
         }

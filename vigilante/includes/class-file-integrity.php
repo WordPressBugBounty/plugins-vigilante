@@ -209,6 +209,21 @@ class Vigilante_File_Integrity {
     const UNFINISHED_OPTION = 'vigilante_integrity_scan_unfinished';
 
     /**
+     * What the update folders held, kept apart when the results are cleared
+     *
+     * A leftover is reported when two scans in a row find it, and what the
+     * last one found travels in its results. «Clear Previous Results» took it
+     * with them, so the next scan found every leftover for the first time
+     * again, reported none and, with nothing else found, the tab said «Good
+     * job!» with the PHP still there (B150, 3.2.0, from the first four blind
+     * reviews of 3.1.1). previous_leftovers() reads it when the results do
+     * not carry their own, and save_scan() drops it once they do.
+     *
+     * @since 3.2.0
+     */
+    const LEFTOVERS_KEPT_OPTION = 'vigilante_update_leftovers_kept';
+
+    /**
      * Seconds left in the request below which the closed-plugins check is
      * left out of the scan
      *
@@ -3289,6 +3304,12 @@ class Vigilante_File_Integrity {
 
         self::stored_update( 'vigilante_last_integrity_scan', time() );
 
+        // These results carry what the update folders hold: what a clear kept
+        // apart is not read any more (B150).
+        if ( isset( $results['update_leftovers'] ) && false !== self::stored_get( self::LEFTOVERS_KEPT_OPTION ) ) {
+            self::stored_delete( self::LEFTOVERS_KEPT_OPTION );
+        }
+
         return true;
     }
 
@@ -3300,6 +3321,8 @@ class Vigilante_File_Integrity {
      * then refuses the whole value, so the name of one file was enough for no
      * scan to be stored (third blind review of 3.1.1, and also in 3.1.0). Each
      * byte of what it does not take is written as \xNN, and the rest stays.
+     * Since 3.2.0 the same goes for a latin1 table, which WordPress does not
+     * check and MySQL fills with «?» (B152).
      *
      * @since 3.1.1
      *
@@ -3312,7 +3335,23 @@ class Vigilante_File_Integrity {
         $network = Vigilante_Settings::network_tasks();
         $table   = $network ? $wpdb->sitemeta : $wpdb->options;
         $column  = $network ? 'meta_value' : 'option_value';
-        $taken   = static function ( $text ) use ( $wpdb, $table, $column ) {
+
+        // WordPress does not check what goes into a latin1 column, because it
+        // takes any byte (class-wpdb.php:3653-3661 in 7.1.5). MySQL converts the
+        // text from the connection, though: with utf8mb4, a character that
+        // latin1 does not have became «?», the serialized value no longer added
+        // up, and the whole result could not be read again while the date of
+        // the scan moved on (B152, 3.2.0, fourth blind review of 3.1.1). Through
+        // such a column only the characters of latin1 itself go as they are:
+        // accented letters, yes; an ideogram or an emoji, as \xNN. A connection
+        // whose charset is unknown is treated as one that converts.
+        $latin1 = 'latin1' === $wpdb->get_col_charset( $table, $column ) && ! in_array( strtolower( (string) $wpdb->charset ), array( 'latin1', 'binary' ), true );
+
+        $taken = static function ( $text ) use ( $wpdb, $table, $column, $latin1 ) {
+            if ( $latin1 ) {
+                return 1 === preg_match( '//u', $text ) && 0 === preg_match( '/[\x{0080}-\x{009F}\x{0100}-\x{10FFFF}]/u', $text );
+            }
+
             $valid = $wpdb->strip_invalid_text_for_column( $table, $column, $text );
 
             // An error is about the table, not about this text.
@@ -4495,11 +4534,20 @@ class Vigilante_File_Integrity {
                     }
 
                     if ( microtime( true ) > $deadline ) {
-                        $found['errors'][] = sprintf(
-                            /* translators: %s: Folder path */
-                            __( 'The folders of wp-content outside plugins, themes and uploads were not checked completely: the time for them ran out in %s. If that folder only holds files that change all the time, such as a cache, add it to Excluded Paths.', 'vigilante' ),
-                            self::without_prefix( $path, ABSPATH )
-                        );
+                        // An update folder is not one to exclude: updates leave
+                        // their files there, and that is what this looks for
+                        // (B151, 3.2.0).
+                        $found['errors'][] = $is_update
+                            ? sprintf(
+                                /* translators: %s: Folder path */
+                                __( 'The update folder %s was not checked completely: its time ran out. Do not add it to Excluded Paths, because updates leave their files there. If no update is running, you can empty it.', 'vigilante' ),
+                                self::without_prefix( $path, ABSPATH )
+                            )
+                            : sprintf(
+                                /* translators: %s: Folder path */
+                                __( 'The folders of wp-content outside plugins, themes and uploads were not checked completely: the time for them ran out in %s. If that folder only holds files that change all the time, such as a cache, add it to Excluded Paths.', 'vigilante' ),
+                                self::without_prefix( $path, ABSPATH )
+                            );
 
                         if ( ! $is_update ) {
                             break 2;
@@ -4764,7 +4812,31 @@ class Vigilante_File_Integrity {
     private function previous_leftovers() {
         $previous = self::stored_get( 'vigilante_last_integrity_results', array() );
 
-        return is_array( $previous ) && isset( $previous['update_leftovers'] ) && is_array( $previous['update_leftovers'] ) ? $previous['update_leftovers'] : array();
+        if ( is_array( $previous ) && isset( $previous['update_leftovers'] ) && is_array( $previous['update_leftovers'] ) ) {
+            return $previous['update_leftovers'];
+        }
+
+        // Cleared results leave it here (B150).
+        $kept = self::stored_get( self::LEFTOVERS_KEPT_OPTION, array() );
+
+        return is_array( $kept ) ? $kept : array();
+    }
+
+    /**
+     * Keep what the update folders held while the results are cleared
+     *
+     * @since 3.2.0
+     *
+     * @param mixed $results The results about to be cleared, as stored.
+     */
+    public static function keep_leftovers_memory( $results ) {
+        $memory = is_array( $results ) && isset( $results['update_leftovers'] ) && is_array( $results['update_leftovers'] ) ? $results['update_leftovers'] : array();
+
+        if ( $memory ) {
+            self::stored_update( self::LEFTOVERS_KEPT_OPTION, $memory, false );
+        } else {
+            self::stored_delete( self::LEFTOVERS_KEPT_OPTION );
+        }
     }
 
     /**
@@ -4796,11 +4868,35 @@ class Vigilante_File_Integrity {
             'auto_updater.lock' => HOUR_IN_SECONDS,
         );
 
-        foreach ( $locks as $lock => $seconds ) {
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- core writes its locks with a direct query too, and another process can have just written this one.
-            $since = (int) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $lock ) );
+        // On a network the locks are in the options of the main site of the
+        // main network: the automatic updates only run there
+        // (class-wp-automatic-updater.php:647 in 7.1.5), and an update from
+        // the network screens takes its lock in that same table
+        // (WP_Upgrader::create_lock(), class-wp-upgrader.php:1096). A site
+        // of a network that has not moved to the network settings scans on
+        // its own and read its own table, where there is never one (B149,
+        // 3.2.0). As Vigilante_Self_Integrity::core_updates_running().
+        $switched = false;
+        if ( is_multisite() && ! ( is_main_site() && is_main_network() ) ) {
+            $main_site = (int) get_main_site_id( get_main_network_id() );
+            if ( $main_site > 0 ) {
+                switch_to_blog( $main_site );
+                $switched = true;
+            }
+        }
 
-            if ( $recent( $since, $seconds ) ) {
+        $taken = array();
+        foreach ( array_keys( $locks ) as $lock ) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- core writes its locks with a direct query too, and another process can have just written this one.
+            $taken[ $lock ] = (int) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $lock ) );
+        }
+
+        if ( $switched ) {
+            restore_current_blog();
+        }
+
+        foreach ( $locks as $lock => $seconds ) {
+            if ( $recent( $taken[ $lock ], $seconds ) ) {
                 return true;
             }
         }
@@ -9959,15 +10055,25 @@ class Vigilante_File_Integrity {
 
                 $file  = is_array( $item ) ? (string) ( $item['file'] ?? '' ) : (string) $item;
                 $state = '';
-                $path  = ABSPATH . ltrim( $file, '/' );
+                $path  = '' === $file ? '' : ABSPATH . ltrim( $file, '/' );
+
+                // A path the scan could not name from the WordPress folder
+                // stays absolute (a content folder outside it, as Bedrock lays
+                // it out), and ABSPATH in front of it found nothing: its key
+                // had no content either (B148, 3.2.0).
+                if ( '' !== $path && ! file_exists( $path ) ) {
+                    $path = $this->absolute_from_finding( $file );
+                }
 
                 // By content, so a file rewritten with the same size and the
                 // same date is still a different file. The ones too large to
                 // hash on every scan go by size, date and the time of their
                 // last change of any kind, which writing to a file moves and
                 // which cannot be set back the way the date can.
-                if ( '' !== $file && is_file( $path ) ) {
-                    $state = filesize( $path ) <= MB_IN_BYTES ? (string) md5_file( $path ) : filesize( $path ) . ':' . filemtime( $path ) . ':' . filectime( $path );
+                if ( '' !== $path && is_file( $path ) ) {
+                    $state = self::content_state( $path );
+                } elseif ( '' !== $path && is_dir( $path ) ) {
+                    $state = $this->folder_php_state( $path );
                 }
 
                 if ( is_array( $item ) && ! empty( $item['ignored_unchecked'] ) ) {
@@ -9981,6 +10087,64 @@ class Vigilante_File_Integrity {
         // In order of importance: only the first 5,000 are remembered, and
         // what is not remembered is reported again.
         return array_values( array_unique( array_merge( $keys['config'], $keys['closed'], $keys['suspicious'], $keys['modified'], $keys['extra'] ) ) );
+    }
+
+    /**
+     * What a file holds, for the key of its finding in the email
+     *
+     * @since 3.2.0
+     *
+     * @param string $path Absolute path of a file.
+     * @return string Its MD5 up to 1 MB; above, its size, date and change time.
+     */
+    private static function content_state( $path ) {
+        $size = (int) filesize( $path );
+
+        return $size <= MB_IN_BYTES ? (string) md5_file( $path ) : $size . ':' . filemtime( $path ) . ':' . filectime( $path );
+    }
+
+    /**
+     * What the PHP files of a folder hold, for the key of its finding in the email
+     *
+     * A finding about a folder (the PHP left in an update folder) had the
+     * folder for a key and nothing about what was in it, so once reported, a
+     * PHP file added to it or one rewritten sent no email (B148: M2 of the
+     * sixth blind review of 3.1.1, already in 3.1.0). Now the key carries the
+     * name and content of every PHP file in it, as content_state() takes those
+     * of a file, and any change to them is news, however often it happens
+     * (Fernando, 3 Dec 2026: what is not ignored is sensitive). Files that are
+     * not PHP do not count, nor those under Excluded Paths. An ignored folder
+     * does not get here while it is the same (is_ignored_version()).
+     *
+     * @since 3.2.0
+     *
+     * @param string $path Absolute path of a folder.
+     * @return string MD5 of the list of PHP files and their contents; 'unreadable'
+     *                when the folder cannot be walked.
+     */
+    private function folder_php_state( $path ) {
+        $root  = trailingslashit( self::slashes( $path ) );
+        $php   = self::php_extensions();
+        $lines = array();
+
+        try {
+            foreach ( self::walk_folder( $path ) as $entry ) {
+                $name = $entry->getPathname();
+
+                if ( ! $entry->isFile() || ! in_array( strtolower( pathinfo( $name, PATHINFO_EXTENSION ) ), $php, true ) || $this->is_path_excluded( $name ) ) {
+                    continue;
+                }
+
+                $lines[] = substr( self::slashes( $name ), strlen( $root ) ) . ' ' . self::content_state( $name );
+            }
+        } catch ( Exception $e ) {
+            unset( $e );
+            return 'unreadable';
+        }
+
+        sort( $lines, SORT_STRING );
+
+        return md5( implode( "\n", $lines ) );
     }
 
     /**

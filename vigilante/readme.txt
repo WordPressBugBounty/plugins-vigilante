@@ -4,7 +4,7 @@ Tags: security, firewall, 2fa, malware, scanner
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.1.1
+Stable tag: 3.2.0
 License: GPL v2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -127,7 +127,7 @@ Achieve Grade A security ratings:
 * Referrer Policy control
 * Permissions Policy (camera, microphone, geolocation, payment, USB)
 * Cross-Origin policies (COEP, COOP, CORP)
-* HTTPS enforcer with automatic mixed content fix
+* HTTPS in four steps, each with its state, plus an optional mixed content fix
 * Server fingerprint hiding - the `Server:` header is neutralized and `X-Powered-By` and other fingerprinting headers are stripped from responses
 
 == File Integrity Monitoring ==
@@ -222,7 +222,7 @@ Control API access to your site:
 * Three access modes: public (default WordPress behavior), authenticated only (closes the API to anonymous visitors), or selective (custom allow/block lists)
 * Block user enumeration via `/wp-json/wp/v2/users`
 * Protect any list of sensitive endpoints from anonymous access
-* Per-plugin compatibility toggles so authenticated mode doesn't break the front-end: WooCommerce, Contact Form 7, Gravity Forms, WPForms, Elementor, Jetpack. oEmbed and Site Health endpoints stay accessible by default
+* Compatibility toggles so authenticated mode doesn't break the front-end: WooCommerce, Contact Form 7, Gravity Forms, WPForms, Elementor, Jetpack, AAWP and the AyudaWP plugins. oEmbed and Site Health endpoints stay open
 
 == Security Tools ==
 
@@ -244,7 +244,7 @@ Vigilant checks its own files too, and tells you how to check them yourself: eve
 
 == Why Vigilant? ==
 
-Most WordPress security plugins reserve their best features for paid plans. Vigilant gives you everything upfront - no premium tier, no feature locks, no upsells. Firewall, 2FA with authenticator app, security headers, file integrity scanner, security audit, on-demand Security Check with weekly regression alerts, and more. All free, all maintained, all following WordPress coding standards.
+Most WordPress security plugins reserve their best features for paid plans. Vigilant gives you everything upfront. Firewall, 2FA with authenticator app, security headers, file integrity scanner, security audit, on-demand Security Check with weekly regression alerts, and more. All free, all maintained, all following WordPress coding standards.
 
 We maintain a detailed feature comparison between Vigilant and other popular security plugins (Wordfence, Solid Security, AIOS, Sucuri, SG Security). See what each offers in its free version and where Vigilant fills the gaps.
 
@@ -353,6 +353,23 @@ Yes. Vigilant includes compatibility settings for WooCommerce. The REST API secu
 = How do I test my security headers? =
 
 Use the built-in header testing tool in the Security Headers tab, or visit securityheaders.com with your site URL to get a security grade.
+
+= My site is behind Cloudflare or a proxy. Does Redirect HTTP to HTTPS work? =
+
+Yes. Vigilant reads the `X-Forwarded-Proto` header the proxy sends, so a visitor who already came over HTTPS is not redirected again. It only trusts that header when the request comes from:
+
+* a Cloudflare address,
+* an IP in Firewall › Trusted proxy IPs,
+* or your own network, when that list is empty.
+
+With Cloudflare in Flexible mode, the link between Cloudflare and your server is plain HTTP:
+
+* Best: switch Cloudflare to Full (strict), with a certificate on your server.
+* If you stay on Flexible and other plugins loop too, add this to `wp-config.php`, above the "stop editing" line:
+
+`if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) && false !== strpos( $_SERVER['HTTP_X_FORWARDED_PROTO'], 'https' ) ) { $_SERVER['HTTPS'] = 'on'; }`
+
+The "Moving the site to HTTPS" box in the Security Headers tab shows the four steps and which ones are done.
 
 = What is Security Check? =
 
@@ -575,60 +592,37 @@ Tokens, hashes and wallet addresses almost always pass: the rule only blocks a `
 
 == Changelog ==
 
-= 3.1.1 =
-Faster file scans, lighter maintenance on large networks, and the PHP security release of November 2026 in Security Check. Fixes scan results that were not stored.
+= 3.2.0 =
+REST API Security switches for AyudaWP plugins, on, and AAWP, off. A guide to move to HTTPS, and network settings that look disabled on subsites. Fixes protected REST routes reached in capitals, redirects behind HTTPS proxies, expired passwords over REST and two-factor logins seen as failed.
 
-* New: File Integrity reports the PHP files that updates leave in their folders, when two scans in a row find them.
-* New: Security Check includes the PHP security release of November 2026 and PHP 8.6, and lists every critical release that is missing.
-* New: on a network, the activity log shows the 404 page copies and weekly Security Checks that had to be skipped.
-* Improved: plugin checksums from WordPress.org are kept for 4 to 7 days, and requested again before a change is reported.
-* Improved: scheduled scans can reuse the status of plugins on WordPress.org for up to 12 hours.
-* Improved: scan results are no longer loaded on every page.
-* Improved: ignored files are checked within a time limit, smallest first. Those not checked are shown as Still ignored.
-* Improved: on a network, weekly Security Checks run one at a time.
-* Improved: on a network, the 404 page copies are renewed in batches and no longer start the tasks of each subsite. Subsites with no visits depend on their own cron again.
-* Improved: rate limiting writes less to the database.
-* Fix: on a network, the main site maintenance, or several Security Checks at once, could leave every site waiting.
-* Fix: an invalid answer from WordPress.org could show an open plugin as removed. A check cut short lost the status of the plugins it had not reached, and whether they were ignored.
-* Fix: some characters in a file name, such as emojis in old databases, kept the scan results from being stored, but the scan date still changed.
-* Fix: File Integrity and self-protection could overlook files with certain names.
-* Fix: checking a very large ignored file could stop the scan.
-* Fix: the notice that your password is about to expire came back on the next screen. Closing it now hides it until the next day, except on the last day.
-
-= 3.1.0 =
-One configuration for the whole network on multisite, set in Network Admin, with each site keeping its own lists and login address. The first network admin screen after updating migrates the settings. Single sites work as before.
-
-* New: on a multisite network, Vigilant has one configuration for the whole network, set in Network Admin › Vigilant, and every site follows it. Each site keeps its own IP and User-Agent lists, login IP whitelist, login address and whether its users are told when it changes, alert recipients, the CSP report address and the addresses left out of its activity log. On each site the network settings are shown read-only and labelled, and they are changed from the network admin only, also by a network administrator working on the main site. On the main site, its CSP report address, its login address, its login IP whitelist and its alert recipients act on every site, so changing them takes a network administrator. Single sites work as before. Props to @calzbert for the _Vigilante Network Sync_ design that informed this feature.
-* New: the first screen a network administrator opens on the main site after updating, or wp vigilante network-config migrate, gives the network the configuration of the main site, in batches and without touching the subsites. A report then names the sites whose settings were different or stricter, without their values, and links each setting to where it is changed; each network administrator can dismiss it, and Settings & Tools keeps a link to it. Redirect HTTP to HTTPS and Fix mixed content stay on if any site had them, and none of the four HTTPS settings acts on a site that is not already on HTTPS. Subsites that never saved their settings blocked XML-RPC entirely; they now follow the main site, which blocks pingbacks only. A site that changes its settings while the migration runs is read again before the switch. Going back to 3.0.14 keeps working: each subsite still has its own settings, and the main site has the network ones, and what the main site changes meanwhile becomes the network configuration again on the way back, server rules included.
-* New: Network sites, a screen of the network admin, also in the menu of the main site, with the self-protection status of the installation, the configuration level of the network, the module switches, the weekly Security Check, presets and Under Attack, the sites of the network with a search, their Security Check and their own settings, the blocked addresses of the whole network, File Integrity and the scheduled tasks.
-* New: two-factor authentication becomes one policy for the network once a network administrator confirms it, from the migration report or with wp vigilante network-config confirm-two-factor; an account is then asked for a second factor when it has an enforced role on any site. Until somebody confirms it, accounts are asked as before, when any site they belong to asks, so nothing is weakened without a decision.
-* New: on a network of subdirectories, while the main site hides its login screen, the login screen of every subsite that shares its domain answers visitors who are not signed in with the 404 page of that subsite, and everyone signs in on the main site. Password reset and the other screens of wp-login.php keep working, and subsites with their own domain and networks of subdomains keep their login screens. Login Security in the network admin says whether they are closed and why not, and the constant VIGILANTE_SUBSITE_LOGIN_OPEN set to true in wp-config.php opens them all. Other plugins can ask Vigilante_Login_Security::subsite_login_closed() and answer the same way with Vigilante_Login_Security::send_login_not_found(). The login address of the main site and its Login Security switch decide this, so changing them takes a network administrator, also before the network is migrated.
-* New: a network setting hides Vigilant from site administrators: no menu, no notices and no requests, except setting up their own authenticator app.
-* Improved: on a network, failed logins and lockouts count for the whole network, so an address locked out on one site is locked out on all of them, where before it had five attempts on each site. Only the login IP whitelist of the main site exempts an address from that count, and changing it takes a network administrator. The rate limit counts visitors who are not signed in for the whole network too, while signed-in users still count on each site. Unblocking an address takes a network administrator.
-* Improved: on a migrated network, File Integrity scans once for the whole installation, from the main site, instead of every site scanning the same files and sending the same email. A site administrator sees, ignores and clears what is in the uploads of that site.
-* Improved: on a migrated network, the main site runs the scheduled tasks of every site in batches (activity log retention, expired two-factor codes and trusted devices, the copy of the 404 page of a hidden login) and schedules the weekly Security Check on every site, spread over the week; until now only the main site ran it when Vigilant was active on the whole network. Self-protection is checked once, by the main site, and every site shows the result.
-* Improved: on a migrated network, the password policy, password expiration, session limits and the warnings about administrators look at the roles of an account on every site, and a network administrator counts as an administrator. Registration approval stays with each site.
-* Improved: on a migrated network, Under Attack mode is switched on and off for the whole network, from Network sites, and its emails say so.
-* Improved: a new site of the network gets the tables of Vigilant when it is created, when Vigilant is active on the whole network.
-* Improved: the settings can no longer be saved through options.php. They are changed from the screens of Vigilant, which check what each user may change.
-* Improved: the confirmation of the button that adds your IP to the whitelist is shorter. On a network it says what the whitelist of that site skips: on a subsite, the PHP checks of that site but not the server rules, which follow the list of the main site. Reported by @calzbert.
-* Improved: Settings & Tools shows its tools in rows of the same height, with the two backups together.
-* Improved: the settings search finds the module switches, the presets and Under Attack on the Dashboard, Trusted proxy IPs, Don't repeat alerts and Accounts without the app. Each result is named like its row, with the other names as keywords.
-* Fix: on a network of more than 200 sites, the two-factor check of a network administrator did not look at the sites after the first 200.
-* Fix: on a network, an account that must use the authenticator app and had not set it up lost its sessions on the update to 3.0.14 once for every site that asks for the app, as each site was opened for the first time. Now it happens once for the whole network. Reported by @calzbert.
-* Fix: on a network where Vigilant is not active on every site, a new password set on a site without Vigilant did not start the day of wrong two-factor codes again.
-* Fix: with a hidden login URL, wp-login.php still showed the login form when the action in the address was written in capitals or with a space, such as ?action=LOGOUT, because Vigilant read the action in lowercase and WordPress reads it as it comes. Reported by @calzbert.
-* Fix: the browser tab of the admin page of any other plugin whose address starts with vigilante was titled Vigilant › Dashboard.
-* Fix: on a network that lets visitors register sites, wp-signup.php showed visitors who are not signed in a log in link with the hidden login address.
-* Fix: a successful login cleared the failed attempts of that address against every account, so anyone with an account of their own, such as a shop customer, could log in every few attempts against another account and never be locked out. Now it clears only the failed attempts against the account that logged in, typed with its user name or its email address, never a lockout that is still running, and the leftovers of a lockout that has already ended.
-* Fix: failed logins typed with an email address longer than 60 characters were not counted, so they never led to a lockout. Now they count, and a successful login does not clear them: they expire on their own.
+* New: REST API Security lets visitors reach the public routes of AI Share & Summarize and Terms & Conditions Consent Log in every mode, with the AyudaWP plugins switch, on by default. The other routes of those plugins stay closed.
+* New: REST API Security has an AAWP switch, off by default, for its country route. Its note says that anyone can call that route and that each call can make requests from your server to geolocation services.
+* New: Security Headers shows the four steps to move the site to HTTPS, in order and each with its state: certificate, site address, redirection and HSTS. While the site address starts with http://, the HSTS setting says it waits for step 2 and links to it.
+* Improved: on a site of a network, the settings that the network decides look disabled: lighter fields, grey labels and grey switches. A tab with nothing to change on that site is dimmed too, and says why.
+* Improved: File Integrity emails again about a folder it already reported, such as an updates folder with PHP left in it, when a PHP file in it is added or changes. Ignored folders stay quiet while they do not change.
+* Improved: when the database does not accept the result of a scan, Run Scan says so instead of Scan completed. The notice about overdue scans and Security Check mention the database too.
+* Improved: when time runs out in the updates folder, the warning says not to add it to Excluded Paths, because updates leave their files there.
+* Improved: the descriptions of Redirect HTTP to HTTPS and Enable CSP are one sentence each, and the first says it stays as a backup if the server or CDN already forces HTTPS.
+* Fix: Redirect HTTP to HTTPS looped for ever behind a proxy that ends HTTPS and reaches the server over http, such as Cloudflare in Flexible mode. Vigilant now reads X-Forwarded-Proto, but only when it comes from Trusted proxy IPs, from Cloudflare or, with no list, from the site's own network. Behind such a proxy, upgrade-insecure-requests and the mixed content fixes also run now.
+* Fix: the rules in .htaccess kept upgrade-insecure-requests, or kept it out, when the site address moved between http and https without saving Security Headers. The dashboard of an administrator now notices the change and rewrites the block, at most once an hour.
+* Fix: when the server ran the scheduled tasks from the command line, as cPanel often does, the weekly Security Check said HTTPS is not active on sites served over HTTPS, and skipped the mixed content and FORCE_SSL_ADMIN checks. It now reads HTTPS from the site address, so the weekly check and Scan now give the same result, the FORCE_SSL_ADMIN warning included.
+* Fix: an account with an expired password could use the REST API when another plugin, such as a JWT or OAuth plugin, had already accepted the request.
+* Fix: in the Selective mode of REST API Security, a visitor reached a route of the protected list by writing it in capitals, such as /wp-json/WP/V2/COMMENTS for /wp/v2/comments, because WordPress finds routes regardless of case. The protected list and the public list of that mode now ignore case too.
+* Fix: with two-factor authentication on, every correct password reached other plugins as a failed login: WP Hide, for one, emailed a Login failed warning, and lockout plugins counted it. On the login screen, Vigilant now goes straight to the code form. From other login forms, such as WooCommerce My Account, nothing changes.
+* Fix: on a network installed in subdirectories, opening the login screen while already logged in asked for the code again, and with codes by email it sent a new one.
+* Fix: with two-factor authentication on and another plugin that moves the login page, such as a membership plugin, a wrong or expired code sent the user to that page, which shows neither the code field nor the reason. Every step of the code now comes back to the WordPress login screen.
+* Fix: coming back to the login screen after a session ran out, or reloading it, counted as a failed login for that address, so an administrator could lock themselves out. With Hide login errors on, it also said Invalid username or password instead of Please log in again.
+* Fix: Clear Previous Results forgot what the updates folders held, so the next scan showed Good job! with the PHP files still there.
+* Fix: on a site of a network that has not moved to network settings, File Integrity did not see an automatic update in progress and could report its files as left behind.
+* Fix: with database tables in latin1 and a utf8mb4 connection, a file name with characters latin1 lacks made the scan results unreadable. Those characters are now stored as codes.
+* Fix: a missing full stop in the recommendation about users who show their login name as display name.
 
 For older changelog entries, please check the [changelog.txt](https://plugins.svn.wordpress.org/vigilante/trunk/changelog.txt) file
 
 == Upgrade Notice ==
 
-= 3.1.1 =
-Faster file scans, lighter maintenance on large networks, and the PHP security release of November 2026 in Security Check. Fixes scan results that were not stored.
+= 3.2.0 =
+REST API Security switches for AyudaWP plugins, on, and AAWP, off. A guide to move to HTTPS, and network settings that look disabled on subsites. Fixes protected REST routes reached in capitals, redirects behind HTTPS proxies, expired passwords over REST and two-factor logins seen as failed.
 
 == Support ==
 

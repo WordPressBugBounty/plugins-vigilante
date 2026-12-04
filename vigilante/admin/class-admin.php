@@ -1858,7 +1858,7 @@ class Vigilante_Admin {
                     'priority' => 'low',
                     'message'  => sprintf(
                         /* translators: %s: Comma-separated list of usernames */
-                        __( 'These users have their login username as display name (publicly visible): %s', 'vigilante' ),
+                        __( 'These users have their login username as display name (publicly visible): %s.', 'vigilante' ),
                         implode( ', ', $exposed_users )
                     ),
                     'tab'      => 'users',
@@ -2146,6 +2146,7 @@ class Vigilante_Admin {
             array( 'tab' => 'rest-api', 'tab_label' => __( 'REST API', 'vigilante' ), 'section' => __( 'REST API Security', 'vigilante' ), 'anchor' => 'vigilante-section-rest-api-main', 'label' => __( 'Access Mode', 'vigilante' ), 'label_en' => 'Access Mode', 'keywords' => _x( 'access mode rest api', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'rest-api', 'tab_label' => __( 'REST API', 'vigilante' ), 'section' => __( 'REST API Security', 'vigilante' ), 'anchor' => 'vigilante-section-rest-api-main', 'label' => __( 'Block User Enumeration', 'vigilante' ), 'label_en' => 'Block User Enumeration', 'keywords' => _x( 'block user enumeration blocking blocked deny users account author slug', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'rest-api', 'tab_label' => __( 'REST API', 'vigilante' ), 'section' => __( 'REST API Security', 'vigilante' ), 'anchor' => 'vigilante-section-rest-api-main', 'label' => __( 'Disable JSONP', 'vigilante' ), 'label_en' => 'Disable JSONP', 'keywords' => _x( 'disable jsonp', 'settings search keywords', 'vigilante' ) ),
+            array( 'tab' => 'rest-api', 'tab_label' => __( 'REST API', 'vigilante' ), 'section' => __( 'REST API Security', 'vigilante' ), 'anchor' => 'vigilante-section-rest-api-main', 'label' => __( 'Plugin Compatibility', 'vigilante' ), 'label_en' => 'Plugin Compatibility', 'keywords' => _x( 'plugin compatibility woocommerce contact form 7 gravity forms wpforms elementor jetpack ayudawp summaries share buttons consent cookies authenticated visitors aawp amazon', 'settings search keywords', 'vigilante' ) ),
             // User Security
             array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Admin monitoring', 'vigilante' ), 'anchor' => 'vigilante-section-users-admin-monitoring', 'label' => __( 'Admin monitoring', 'vigilante' ), 'label_en' => 'Admin monitoring', 'keywords' => _x( 'admin monitoring administrator administrators', 'settings search keywords', 'vigilante' ) ),
             array( 'tab' => 'users', 'tab_label' => __( 'User Security', 'vigilante' ), 'section' => __( 'Registration approval', 'vigilante' ), 'anchor' => 'vigilante-section-users-registration', 'label' => __( 'Registration approval', 'vigilante' ), 'label_en' => 'Registration approval', 'keywords' => _x( 'registration approval signup register approve moderate', 'settings search keywords', 'vigilante' ) ),
@@ -3073,11 +3074,22 @@ class Vigilante_Admin {
                 if ( $module && empty( $options['modules'][ $module ] ) ) {
                     $is_disabled = true;
                 }
+                $is_network = $this->tab_is_network_only( $tab_id );
+                if ( $is_disabled ) {
+                    $vg_tab_title = __( 'Module Disabled', 'vigilante' );
+                } elseif ( $is_network && current_user_can( 'manage_network_options' ) ) {
+                    $vg_tab_title = __( 'Everything on this tab belongs to the network: change it in Network Admin › Vigilant.', 'vigilante' );
+                } elseif ( $is_network ) {
+                    $vg_tab_title = __( 'Everything on this tab belongs to the network: only a network administrator can change it.', 'vigilante' );
+                } else {
+                    $vg_tab_title = '';
+                }
                 ?>
                 <a href="<?php echo esc_url( $this->tab_url( $tab_id ) ); ?>"
-                   class="nav-tab <?php echo $this->current_tab === $tab_id ? 'nav-tab-active' : ''; ?> <?php echo $is_disabled ? 'vigilante-tab-disabled' : ''; ?>"
-                   <?php if ( $is_disabled ) : ?>title="<?php esc_attr_e( 'Module Disabled', 'vigilante' ); ?>"<?php endif; ?>>
+                   class="nav-tab <?php echo $this->current_tab === $tab_id ? 'nav-tab-active' : ''; ?> <?php echo $is_disabled ? 'vigilante-tab-disabled' : ''; ?> <?php echo $is_network ? 'vigilante-tab-network' : ''; ?>"
+                   <?php if ( '' !== $vg_tab_title ) : ?>title="<?php echo esc_attr( $vg_tab_title ); ?>"<?php endif; ?>>
                     <?php echo esc_html( $tab_name ); ?>
+                    <?php if ( $is_network ) : ?><span class="vigilante-tab-network-icon dashicons dashicons-networking" aria-hidden="true"></span><?php endif; ?>
                     <?php if ( $is_disabled ) : ?><span class="vigilante-tab-off">OFF</span><?php endif; ?>
                 </a>
             <?php endforeach; ?>
@@ -3192,6 +3204,42 @@ class Vigilante_Admin {
      */
     private function legacy_shared_lock() {
         return 'normal' === $this->screen_context() && $this->shared_files_locked();
+    }
+
+    /**
+     * Whether a tab has nothing of this site on this screen
+     *
+     * On a site of a migrated network (the main site included), render_tabs()
+     * dims these tabs and says why, the way VigIA dims a tab it cedes, so
+     * nobody opens them to find every field read-only. They still open.
+     * Measured on demo1 of a migrated network on 4 Dec 2026: Security Headers
+     * and REST API print no field of the site (the Test button of Security
+     * Headers only measures); WordPress Hardening neither, and its database
+     * prefix changes only from the main site with network rights
+     * (Vigilante_Database_Prefix::can_change_prefix()); Users only has the
+     * account tools, which need network rights (user_actions_locked()).
+     *
+     * @since 3.2.0
+     *
+     * @param string $tab_id Tab id.
+     * @return bool
+     */
+    private function tab_is_network_only( $tab_id ) {
+        if ( 'site' !== $this->screen_context() ) {
+            return false;
+        }
+
+        switch ( $tab_id ) {
+            case 'headers':
+            case 'rest-api':
+                return true;
+            case 'users':
+                return $this->user_actions_locked();
+            case 'wp-hardening':
+                return is_wp_error( ( new Vigilante_Database_Prefix() )->can_change_prefix() );
+        }
+
+        return false;
     }
 
     /**
@@ -6082,6 +6130,7 @@ class Vigilante_Admin {
             'rest_api_security.block_user_enumeration' => __( 'Block User Enumeration', 'vigilante' ),
             'rest_api_security.disable_jsonp' => __( 'Disable JSONP', 'vigilante' ),
             'rest_api_security.mode' => __( 'Access Mode', 'vigilante' ),
+            'rest_api_security.plugin_compatibility' => __( 'Plugin Compatibility', 'vigilante' ),
             'security_headers.cross_origin_policies.embedder_policy' => __( 'Cross-Origin-Embedder-Policy (COEP)', 'vigilante' ),
             'security_headers.cross_origin_policies.opener_policy' => __( 'Cross-Origin-Opener-Policy (COOP)', 'vigilante' ),
             'security_headers.cross_origin_policies.resource_policy' => __( 'Cross-Origin-Resource-Policy (CORP)', 'vigilante' ),
@@ -8637,6 +8686,122 @@ class Vigilante_Admin {
         <?php
     }
 
+    /**
+     * The steps to move a site to HTTPS, each with its state
+     *
+     * Read from what the screen already knows, with no request to anywhere: the
+     * certificate works if this page came over HTTPS (also through a trusted
+     * proxy, Vigilante_IP_Utils::request_is_https()); the address is done when
+     * both addresses start with https://; the redirect and HSTS read their
+     * settings. Those two wait while the home address is http://, because
+     * until then they do nothing (redirect_to_https() and the HSTS field read
+     * that same address). Vigilant guides and never changes the address
+     * itself. Mockup approved by Fernando on 3 Dec 2026
+     * (recursos/3.2.0/bocetos/https-hsts.html).
+     *
+     * @since 3.2.0
+     *
+     * @param array $options The security_headers section.
+     */
+    private function render_https_steps( $options ) {
+        $home_https = 0 === strpos( (string) get_option( 'home' ), 'https://' );
+        $both_https = $home_https && 0 === strpos( (string) get_option( 'siteurl' ), 'https://' );
+        $cert_ok    = Vigilante_IP_Utils::request_is_https();
+        $redirect   = ! empty( $options['redirect_http_to_https'] );
+        $hsts       = ! empty( $options['hsts']['enabled'] );
+        $max_age    = isset( $options['hsts']['max_age'] ) ? absint( $options['hsts']['max_age'] ) : 31536000;
+        $link       = static function ( $url, $text ) {
+            return '<a href="' . esc_url( $url ) . '">' . esc_html( $text ) . '</a>';
+        };
+        $steps      = array();
+
+        if ( $cert_ok ) {
+            $steps[] = array( 'ok', esc_html__( 'Certificate: works. You are viewing this page over HTTPS.', 'vigilante' ) );
+        } else {
+            $steps[] = array(
+                'todo',
+                sprintf(
+                    /* translators: %s: link that opens this same page over HTTPS. */
+                    esc_html__( 'Certificate: not checked. This page was loaded over http://. %s. If the browser warns about the certificate, stop here: your hosting provider has to install one.', 'vigilante' ),
+                    $link( set_url_scheme( $this->tab_url( 'headers' ), 'https' ), __( 'Open it over HTTPS', 'vigilante' ) )
+                ),
+            );
+        }
+
+        if ( $both_https ) {
+            $steps[] = array( 'ok', esc_html__( 'Site address: starts with https://.', 'vigilante' ) );
+        } elseif ( is_multisite() ) {
+            // Settings › General has no address fields on a network.
+            $steps[] = array( 'todo', esc_html__( 'Site address: still starts with http://. A network administrator changes it in Network Admin › Sites.', 'vigilante' ) );
+        } elseif ( defined( 'WP_HOME' ) || defined( 'WP_SITEURL' ) ) {
+            // With the constants, the fields of Settings › General are locked.
+            $steps[] = array( 'todo', esc_html__( 'Site address: still starts with http://. It is set in wp-config.php (WP_HOME and WP_SITEURL): change it there.', 'vigilante' ) );
+        } else {
+            $steps[] = array(
+                'todo',
+                sprintf(
+                    /* translators: %s: link to Settings › General. */
+                    esc_html__( 'Site address: still starts with http://. Change both addresses in %s. After saving, WordPress may ask you to log in again.', 'vigilante' ),
+                    $link( admin_url( 'options-general.php' ), __( 'Settings › General', 'vigilante' ) )
+                ),
+            );
+        }
+
+        $locked = $this->network_field_locked( 'security_headers[redirect_http_to_https]' );
+        if ( ! $home_https ) {
+            $steps[] = array( 'wait', esc_html__( 'Redirection: waits for step 2.', 'vigilante' ) );
+        } elseif ( $redirect ) {
+            $steps[] = array( 'ok', esc_html__( 'Redirection: on.', 'vigilante' ) );
+        } elseif ( $locked ) {
+            $steps[] = array( 'todo', esc_html__( 'Redirection: off.', 'vigilante' ), true );
+        } else {
+            $steps[] = array(
+                'todo',
+                sprintf(
+                    /* translators: %s: link to the "Redirect HTTP to HTTPS" setting, below on the same tab. */
+                    esc_html__( 'Redirection: off. Turn on %s, below, unless your server or CDN already does it.', 'vigilante' ),
+                    $link( '#field-redirect-http-to-https', __( 'Redirect HTTP to HTTPS', 'vigilante' ) )
+                ),
+            );
+        }
+
+        $locked = $this->network_field_locked( 'security_headers[hsts][enabled]' );
+        if ( ! $home_https ) {
+            $steps[] = array( 'wait', esc_html__( 'HSTS: waits for step 2.', 'vigilante' ) );
+        } elseif ( $hsts ) {
+            $steps[] = array(
+                'ok',
+                /* translators: %s: how long browsers remember it, such as "1 year". */
+                sprintf( esc_html__( 'HSTS: on, %s.', 'vigilante' ), esc_html( human_time_diff( 0, $max_age ) ) ),
+            );
+        } elseif ( $locked ) {
+            $steps[] = array( 'todo', esc_html__( 'HSTS: off.', 'vigilante' ), true );
+        } else {
+            $steps[] = array(
+                'todo',
+                sprintf(
+                    /* translators: %s: link to the HSTS section, below on the same tab. */
+                    esc_html__( 'HSTS: off. Once the steps above have been working for a while, turn it on in %s, below, starting with a short max age.', 'vigilante' ),
+                    $link( '#vigilante-section-headers-hsts', __( 'HSTS', 'vigilante' ) )
+                ),
+            );
+        }
+        ?>
+        <div id="vigilante-https-steps" class="vigilante-https-steps">
+            <p class="vigilante-https-steps-title"><strong><?php esc_html_e( 'Moving the site to HTTPS', 'vigilante' ); ?></strong></p>
+            <p class="description"><?php esc_html_e( 'Four steps, in this order. Each one says whether it is done.', 'vigilante' ); ?></p>
+            <ol>
+                <?php foreach ( $steps as $vg_i => $vg_step ) : ?>
+                    <li class="vigilante-https-step-<?php echo esc_attr( $vg_step[0] ); ?>">
+                        <span class="vigilante-https-step-mark" aria-hidden="true"><?php echo 'ok' === $vg_step[0] ? '&#10003;' : esc_html( (string) ( $vg_i + 1 ) ); ?></span>
+                        <span><?php echo wp_kses( $vg_step[1], array( 'a' => array( 'href' => array() ) ) ); ?><?php if ( ! empty( $vg_step[2] ) ) { $this->render_scope_badge( 'network' ); } ?></span>
+                    </li>
+                <?php endforeach; ?>
+            </ol>
+        </div>
+        <?php
+    }
+
     private function render_tab_headers() {
         $is_disabled = $this->render_module_disabled_notice( 'security_headers' );
         // Every setting on this tab ends up in .htaccess, so on a subsite the
@@ -8699,7 +8864,7 @@ class Vigilante_Admin {
                                 <input type="checkbox" name="security_headers[csp][enabled]" <?php disabled( $this->network_field_locked( 'security_headers[csp][enabled]' ) ); ?> value="1" <?php checked( ! empty( $options['csp']['enabled'] ) ); ?>>
                                 <?php esc_html_e( 'Enable Content Security Policy', 'vigilante' ); ?>
                             </label>
-                            <p class="description"><?php esc_html_e( 'The default policy includes upgrade-insecure-requests, which asks browsers to request every http:// resource over https. Vigilant writes it only when the site address starts with https://, because on a site served over http it would stop every stylesheet, script and image from loading. If your site is served over https through a proxy or CDN that terminates TLS, set the site address to https:// in Settings > General; the rules follow the next time this tab is saved or Vigilant is updated.', 'vigilante' ); ?></p>
+                            <p class="description"><?php esc_html_e( 'Adds upgrade-insecure-requests only once the site address starts with https://, so a site still on http:// keeps loading.', 'vigilante' ); ?></p>
                         </td>
                     </tr>
                     <tr>
@@ -8714,21 +8879,16 @@ class Vigilante_Admin {
                 </table>
 
                 <h3 id="vigilante-section-headers-force-https"><?php esc_html_e( 'HTTPS', 'vigilante' ); ?><?php $this->render_scope_badge( 'network' ); ?></h3>
-                <?php if ( 'site' === $this->screen_context() && 0 !== strpos( (string) get_option( 'home' ), 'https://' ) ) : // The address the HTTPS options read (class-https-enforcer.php). ?>
-                <div class="notice notice-warning inline vigilante-https-not-here">
-                    <p><?php esc_html_e( 'This site\'s address still starts with http://, so these options do not apply to it. A network administrator changes it in Network Admin › Sites.', 'vigilante' ); ?></p>
-                </div>
-                <?php endif; ?>
-                <p class="description"><?php esc_html_e( 'HTTPS is strongly recommended, but Vigilant will not impose it. Enable only what your site already supports.', 'vigilante' ); ?></p>
+                <?php $this->render_https_steps( $options ); ?>
                 <table class="form-table">
-                    <tr>
+                    <tr id="field-redirect-http-to-https">
                         <th scope="row"><?php esc_html_e( 'Redirect HTTP to HTTPS', 'vigilante' ); ?></th>
                         <td>
                             <label>
                                 <input type="checkbox" name="security_headers[redirect_http_to_https]" <?php disabled( $this->network_field_locked( 'security_headers[redirect_http_to_https]' ) ); ?> value="1" <?php checked( ! empty( $options['redirect_http_to_https'] ) ); ?>>
                                 <?php esc_html_e( 'Send visitors arriving over HTTP to the HTTPS address', 'vigilante' ); ?>
                             </label>
-                            <p class="description"><?php esc_html_e( 'Only applies when the site address is already an https:// one. On a site still published over HTTP it does nothing, so it cannot leave the site unreachable.', 'vigilante' ); ?></p>
+                            <p class="description"><?php esc_html_e( 'Redirects from WordPress; if your server or CDN already forces HTTPS, this stays as a backup.', 'vigilante' ); ?></p>
                         </td>
                     </tr>
                     <tr>
@@ -8767,7 +8927,15 @@ class Vigilante_Admin {
                 <?php $vig_home_https = ( 0 === strpos( (string) get_option( 'home' ), 'https://' ) ); ?>
                 <p class="description"><?php esc_html_e( 'Tells browsers to reach this site over HTTPS and never over HTTP, for as long as the max age below.', 'vigilante' ); ?></p>
                 <?php if ( ! $vig_home_https ) : ?>
-                    <p class="description vigilante-inline-warning" style="color:#b32d2e"><strong><?php esc_html_e( 'Unavailable: the site address still starts with http://. Enabling HSTS on a site not published over HTTPS would make it unreachable in any browser that honours it.', 'vigilante' ); ?></strong></p>
+                    <p class="description vigilante-inline-warning" style="color:#b32d2e"><strong>
+                        <?php
+                        printf(
+                            /* translators: %s: link to the "Moving the site to HTTPS" box, higher up on the same tab. */
+                            esc_html__( 'Unavailable until the site address starts with https:// (step 2 of %s, above). Enabling HSTS on a site not published over HTTPS would make it unreachable in any browser that honours it.', 'vigilante' ),
+                            '<a href="#vigilante-https-steps">' . esc_html__( 'Moving the site to HTTPS', 'vigilante' ) . '</a>'
+                        );
+                        ?>
+                    </strong></p>
                 <?php endif; ?>
                 <table class="form-table">
                     <tr>
@@ -8945,6 +9113,43 @@ class Vigilante_Admin {
                                 <input type="checkbox" name="rest_api_security[disable_jsonp]" <?php disabled( $this->network_field_locked( 'rest_api_security[disable_jsonp]' ) ); ?> value="1" <?php checked( ! empty( $options['disable_jsonp'] ) ); ?>>
                                 <?php esc_html_e( 'Disable JSONP support in REST API', 'vigilante' ); ?>
                             </label>
+                        </td>
+                    </tr>
+                    <tr id="field-rest-plugin-compatibility">
+                        <th scope="row"><?php esc_html_e( 'Plugin Compatibility', 'vigilante' ); ?></th>
+                        <td>
+                            <?php
+                            // One box per key of plugin_compatibility, on or off: the
+                            // save reads a key the form does not carry as unticked, so
+                            // a key left out of this list would be switched off by every
+                            // save of the tab (3.2.0, cell F of poc/rest-compatibilidad.sh).
+                            $vg_compat         = $options['plugin_compatibility'] ?? array();
+                            $vg_compat_choices = array(
+                                'woocommerce'    => array( 'WooCommerce', '/wc/, /wc-blocks/, /wc-auth/' ),
+                                'contact_form_7' => array( 'Contact Form 7', '/contact-form-7/' ),
+                                'gravity_forms'  => array( 'Gravity Forms', '/gf/, /gravityforms/' ),
+                                'wpforms'        => array( 'WPForms', '/wpforms/' ),
+                                'elementor'      => array( 'Elementor', '/elementor/' ),
+                                'jetpack'        => array( 'Jetpack', '/jetpack/' ),
+                                'ayudawp'        => array( __( 'AyudaWP plugins', 'vigilante' ), implode( ', ', Vigilante_Rest_Api_Security::AYUDAWP_PUBLIC_ROUTES ) ),
+                                // Off by default (3.2.0): the note says why.
+                                'aawp'           => array( 'AAWP', implode( ', ', Vigilante_Rest_Api_Security::AAWP_PUBLIC_ROUTES ), __( 'Anyone can call this route, and each call can make requests from your server to geolocation services.', 'vigilante' ) ),
+                            );
+                            ?>
+                            <fieldset>
+                                <legend class="screen-reader-text"><?php esc_html_e( 'Plugin Compatibility', 'vigilante' ); ?></legend>
+                                <?php foreach ( $vg_compat_choices as $vg_key => $vg_choice ) : ?>
+                                    <label style="display:block;margin-bottom:4px;">
+                                        <input type="checkbox" name="rest_api_security[plugin_compatibility][<?php echo esc_attr( $vg_key ); ?>]" <?php disabled( $this->network_field_locked( 'rest_api_security[plugin_compatibility][' . $vg_key . ']' ) ); ?> value="1" <?php checked( ! empty( $vg_compat[ $vg_key ] ) ); ?>>
+                                        <?php echo esc_html( $vg_choice[0] ); ?>
+                                        <code><?php echo esc_html( $vg_choice[1] ); ?></code>
+                                        <?php if ( ! empty( $vg_choice[2] ) ) : ?>
+                                            <span class="description" style="display:block;margin-left:24px;"><?php echo esc_html( $vg_choice[2] ); ?></span>
+                                        <?php endif; ?>
+                                    </label>
+                                <?php endforeach; ?>
+                            </fieldset>
+                            <p class="description"><?php esc_html_e( 'Visitors can use these routes in every mode, because these plugins call them from the site.', 'vigilante' ); ?></p>
                         </td>
                     </tr>
                 </table>
@@ -11363,7 +11568,7 @@ class Vigilante_Admin {
             elseif ( $last_scan && $this->settings->is_module_enabled( 'file_integrity' ) && Vigilante_File_Integrity::is_scan_overdue( $last_scan, $options['scan_frequency'] ?? 'daily' ) ) :
                 ?>
             <div class="notice notice-warning inline">
-                <p><strong><?php esc_html_e( 'Scans are scheduled, and none has finished since the date below.', 'vigilante' ); ?></strong> <?php esc_html_e( 'Either WordPress is not running its scheduled tasks, or the server stops the scan before it ends, and a scan that is stopped stores no result. What you see here is old. Run a scan now: if it finishes, the scheduled tasks are what is failing. If it does not, the site is too large for the time the server gives a request, and adding large folders that do not need checking to Excluded Paths leaves more time for the rest.', 'vigilante' ); ?></p>
+                <p><strong><?php esc_html_e( 'Scans are scheduled, and none has finished since the date below.', 'vigilante' ); ?></strong> <?php esc_html_e( 'WordPress may not be running its scheduled tasks, the server may stop the scan before it ends, or the database may not accept its result. Run a scan now: if the date below changes, the scheduled tasks are what is failing. If it does not, add large folders that need no checking to Excluded Paths.', 'vigilante' ); ?></p>
             </div>
             <?php endif; ?>
             <?php if ( $last_scan && ! $vg_scans_here ) : ?>
@@ -13659,8 +13864,12 @@ class Vigilante_Admin {
             );
         }
 
-        // Save new results
-        Vigilante_File_Integrity::save_scan( $results );
+        // Save new results. When the database does not take them, the button
+        // says so: «Scan completed.» reloaded the page with the previous scan
+        // as if it were this one (B151, 3.2.0). The notice adds its date.
+        if ( ! Vigilante_File_Integrity::save_scan( $results ) ) {
+            wp_send_json_error( __( 'The scan finished, but the database did not accept its result, so it was not saved.', 'vigilante' ) );
+        }
 
         // On the main site the scan does compute the lines of wp-config.php and
         // .htaccess, for the network administrator. Somebody without network
@@ -13718,6 +13927,11 @@ class Vigilante_Admin {
 
         $results   = Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_results' );
         $scanned_at = Vigilante_File_Integrity::stored_get( 'vigilante_last_integrity_scan' );
+
+        // What the update folders held is not a result: it says which leftovers
+        // two scans in a row have found, and without it the next scan said
+        // «Good job!» with them still there (B150, 3.2.0).
+        Vigilante_File_Integrity::keep_leftovers_memory( $results );
 
         Vigilante_File_Integrity::stored_delete( 'vigilante_last_integrity_results' );
         Vigilante_File_Integrity::stored_delete( 'vigilante_last_integrity_scan' );

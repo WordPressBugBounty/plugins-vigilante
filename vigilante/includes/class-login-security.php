@@ -1784,6 +1784,21 @@ class Vigilante_Login_Security {
             return;
         }
 
+        // A login cookie that no longer works, not a password tried (3.2.0).
+        // wp-login.php calls wp_signon() with no credentials on every load,
+        // before it looks at reauth (wp-login.php:1316 in 7.1.5), and with a
+        // stale auth cookie wp_authenticate_cookie() answers expired_session
+        // (wp-includes/user.php:351), which wp_authenticate() reports through
+        // wp_login_failed (pluggable.php:716-718). Until 3.1.x every visit to
+        // the login screen after a session ran out, and every reload of it,
+        // used up one attempt for that address. Core only raises it when the
+        // username and the password are both empty, so it is skipped only
+        // then and only when it comes alone: an error that also carries
+        // another code, or a username, still counts.
+        if ( '' === (string) $username && $error instanceof WP_Error && array( 'expired_session' ) === $error->get_error_codes() ) {
+            return;
+        }
+
         // Kept for anything outside the plugin that marks its own controlled
         // rejection. Nothing inside Vigilant sets it any more.
         if ( apply_filters( 'vigilante_skip_failed_login_count', false ) ) {
@@ -2033,6 +2048,10 @@ class Vigilante_Login_Security {
         $allowed_codes = array(
             // Login Security
             'vigilante_lockout',
+            // Core: the visitor's own login cookie no longer works ("Please
+            // log in again."). It says nothing about any account, and masked
+            // it read as a wrong password on a plain visit (3.2.0).
+            'expired_session',
             // User Security
             'vigilante_force_reset',
             // pending_approval, email_not_verified and session_limit_exceeded

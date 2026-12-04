@@ -132,6 +132,16 @@ trait Vigilante_Two_Factor_Session {
      */
     private $app_password_user_id = 0;
 
+    /**
+     * Whether this request opened a verification session (B103, 3.2.0).
+     *
+     * Set by set_pending_verification(). Only the class that opened it moves
+     * the login screen on to the code form: see finish_pending_on_login_screen().
+     *
+     * @var bool
+     */
+    private $pending_opened_here = false;
+
     // =========================================================================
     // Names
     // =========================================================================
@@ -170,6 +180,9 @@ trait Vigilante_Two_Factor_Session {
         // sends the visitor back to. Both classes use the trait, so both
         // register this; the notice itself prints once (see the method).
         add_filter( 'login_message', array( $this, 'show_2fa_session_notice' ) );
+
+        // Last on authenticate, so every other plugin's filter runs first (B103).
+        add_filter( 'authenticate', array( $this, 'finish_pending_on_login_screen' ), PHP_INT_MAX );
     }
 
     /**
@@ -221,6 +234,30 @@ trait Vigilante_Two_Factor_Session {
     }
 
     /**
+     * The login screen that draws the code form: wp-login.php itself
+     *
+     * Every second factor redirect goes here. The code form hangs off
+     * login_form and the notices off login_message, and only wp-login.php
+     * fires them. wp_login_url() is the address the site gives for logging in,
+     * and another plugin can point it at a page of its own (membership and
+     * custom login plugins do, for every account): an administrator sent
+     * there after a correct password found no code field and could not finish
+     * (B155, blind round A of 3.2.0), and the same happened since 2.11.12 after
+     * a wrong code or a new code by email. This is wp_login_url() before its
+     * filter (general-template.php:677 in 7.1.5). Vigilant's hidden login URL
+     * still applies: it rewrites this address on site_url, the same way it
+     * rewrites the action of the login form
+     * (Vigilante_Login_Security::filter_site_url()).
+     *
+     * @since 3.2.0
+     *
+     * @return string
+     */
+    private function login_screen_url() {
+        return site_url( 'wp-login.php', 'login' );
+    }
+
+    /**
      * Send the visitor back to the login screen with an explanation
      *
      * @since 2.11.12
@@ -229,7 +266,7 @@ trait Vigilante_Two_Factor_Session {
      * @return void
      */
     private function redirect_to_login_with_notice( $notice ) {
-        wp_safe_redirect( add_query_arg( 'vigilante_2fa_notice', rawurlencode( $notice ), wp_login_url() ) );
+        wp_safe_redirect( add_query_arg( 'vigilante_2fa_notice', rawurlencode( $notice ), $this->login_screen_url() ) );
         exit;
     }
 
@@ -292,6 +329,92 @@ trait Vigilante_Two_Factor_Session {
         );
     }
 
+    /**
+     * Whether this "login" is the session the browser already has open (B62)
+     *
+     * wp-login.php calls wp_signon() with no credentials on every load, and
+     * wp_authenticate_cookie() (priority 30) then returns the account of a valid
+     * auth cookie (wp-includes/user.php:338-342 in 7.1.5). The browser only sends
+     * that cookie to wp-login.php when its path covers it: on a single site and a
+     * subdomain network it lives under /wp-admin (default-constants.php:318,
+     * pluggable.php:1193-1194), but on a subdirectory network it is the site root
+     * (ms-default-constants.php:73-75). There, until 3.2.0, opening the login
+     * screen while logged in opened a verification session, and with the email
+     * method sent a code.
+     *
+     * That session was opened with its second factor, so there is nothing to ask.
+     * Both conditions are needed: no credentials, which is what core checks, and
+     * the same account as the auth cookie, so a plugin that signs someone in with
+     * empty credentials (single sign-on, say) is still asked for the code.
+     *
+     * @since 3.2.0
+     *
+     * @param WP_User $user     Account being authenticated.
+     * @param string  $username Username sent, if any.
+     * @param string  $password Password sent, if any.
+     * @return bool
+     */
+    private function is_session_already_open( $user, $username, $password ) {
+        if ( ! empty( $username ) || ! empty( $password ) ) {
+            return false;
+        }
+
+        return (int) $user->ID === (int) wp_validate_auth_cookie();
+    }
+
+    /**
+     * On wp-login.php, go on to the code form instead of failing the login (B103)
+     *
+     * check_2fa_requirement() returns a WP_Error to stop the login, and
+     * wp_authenticate() fires wp_login_failed for every WP_Error except
+     * empty_username and empty_password (wp-includes/pluggable.php:716-719 in
+     * 7.1.5). Vigilant skips its own rejections (CONTROLLED_REJECTIONS), but every
+     * other listener took each correct password for a failed login: WP Hide sent
+     * a "Login failed" email, and lockout plugins counted it.
+     *
+     * Hooked last on authenticate, so every other plugin's filter still runs and
+     * can still refuse the login with its own error. If the verification opened
+     * in this request is still the only outcome, and this is wp-login.php
+     * (login_init has fired), the visitor is sent to the code form, which the
+     * pending cookie shows on the next load, and the request ends before core
+     * announces a failure. redirect_to travels in the session.
+     *
+     * Anywhere else nothing changes: the WooCommerce login and other forms keep
+     * the WP_Error, which is what stops them, and REST and XML-RPC never open a
+     * session, so they still refuse.
+     *
+     * @since 3.2.0
+     *
+     * @param WP_User|WP_Error|null $user Outcome of the authenticate filter so far.
+     * @return WP_User|WP_Error|null
+     */
+    public function finish_pending_on_login_screen( $user ) {
+        if ( ! $this->pending_opened_here || ! did_action( 'login_init' ) || $this->is_api_request() ) {
+            return $user;
+        }
+
+        if ( ! is_wp_error( $user ) || array( 'vigilante_2fa_required' ) !== $user->get_error_codes() ) {
+            return $user;
+        }
+
+        // Cookies off: the pending cookie would not come back, and core explains
+        // that right after (wp-login.php:1329 in 7.1.5), so the error is left to it.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Core's own test-cookie flag, read as wp-login.php reads it; it only decides whether to redirect, and without the redirect the login fails as before 3.2.0.
+        if ( isset( $_POST['testcookie'] ) && empty( $_COOKIE[ TEST_COOKIE ] ) ) {
+            return $user;
+        }
+
+        $args = array( 'vigilante_2fa' => '1' );
+
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Keeps the modal re-login layout, read as wp-login.php reads it (wp-login.php:568); decides nothing else.
+        if ( isset( $_REQUEST['interim-login'] ) ) {
+            $args['interim-login'] = '1';
+        }
+
+        wp_safe_redirect( add_query_arg( $args, $this->login_screen_url() ) );
+        exit;
+    }
+
     // =========================================================================
     // Pending verification session (S3, S15)
     // =========================================================================
@@ -352,6 +475,8 @@ trait Vigilante_Two_Factor_Session {
 
         // Make the token available in the current request.
         $_COOKIE[ $this->pending_cookie_name() ] = $token;
+
+        $this->pending_opened_here = true;
 
         return $token;
     }
@@ -923,11 +1048,11 @@ trait Vigilante_Two_Factor_Session {
 
             $this->log_event( '2fa_nonce_failed', $user_id, __( 'Verification form submitted with an invalid or expired nonce', 'vigilante' ), 'warning' );
 
-            wp_safe_redirect( add_query_arg( 'vigilante_2fa', '1', wp_login_url() ) );
+            wp_safe_redirect( add_query_arg( 'vigilante_2fa', '1', $this->login_screen_url() ) );
             exit;
         }
 
-        wp_safe_redirect( wp_login_url() );
+        wp_safe_redirect( $this->login_screen_url() );
         exit;
     }
 

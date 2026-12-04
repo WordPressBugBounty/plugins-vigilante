@@ -20,6 +20,47 @@ if ( ! defined( 'ABSPATH' ) ) {
 class Vigilante_Rest_Api_Security {
 
     /**
+     * Routes the AyudaWP plugins open to visitors on purpose
+     *
+     * Let through by the 'ayudawp' compatibility switch. Each one is a whole
+     * route, never a namespace: the other routes of these plugins ask for a
+     * capability, and a visitor has no business reaching them in a strict mode.
+     * The list is the inventory of every REST route the family registers with
+     * a permission_callback that lets a visitor in (3 Dec 2026); a public route
+     * added to one of those plugins has to be added here.
+     *
+     * @since 3.2.0
+     *
+     * @var string[]
+     */
+    const AYUDAWP_PUBLIC_ROUTES = array(
+        '/aiss/v1/summary/generate', // AI Summaries & Share Buttons: the visitors' "Generate summary" button.
+        '/aiss/v1/track',            // AI Summaries & Share Buttons: the share click counter.
+        '/tccl/v1/consent',          // Cookies, Terms & Conditions Consent Log: the consent box.
+        '/tccl/v1/cookie-consent',   // Cookies, Terms & Conditions Consent Log: the cookie banner record.
+    );
+
+    /**
+     * Routes AAWP opens to visitors on purpose
+     *
+     * Let through by the 'aawp' compatibility switch, which is off until the
+     * administrator ticks it (Fernando, 3 Dec 2026). Since AAWP 5.1.2 its
+     * script asks this route for the country of the visitor and changes the
+     * Amazon links with the answer (includes/hooks.php:600-613 of AAWP 5.1.2,
+     * permission_callback __return_true). In authenticated_only mode it got a
+     * 401, and the links stayed on the default store with nothing said.
+     * Anyone can call the route, and each call can make requests from the
+     * server to geolocation services: that is why it is off by default.
+     *
+     * @since 3.2.0
+     *
+     * @var string[]
+     */
+    const AAWP_PUBLIC_ROUTES = array(
+        '/aawp/v1/country',
+    );
+
+    /**
      * Settings instance
      *
      * @var Vigilante_Settings
@@ -77,22 +118,9 @@ class Vigilante_Rest_Api_Security {
             return $result;
         }
 
-        // Get current mode
-        $mode = $this->options['mode'] ?? 'selective';
+        $verdict = $this->classify_route( $this->get_current_route() );
 
-        // Open mode - allow all
-        if ( 'open' === $mode ) {
-            return $result;
-        }
-
-        // Authenticated only - block all unauthenticated except hard-coded
-        // essentials (oEmbed, Site Health) and endpoints from compatible
-        // plugins. Does NOT honour the selective-mode "public list".
-        if ( 'authenticated_only' === $mode ) {
-            if ( $this->is_allowed_unauthenticated_endpoint() ) {
-                return $result;
-            }
-
+        if ( 'requires_login' === $verdict ) {
             return new WP_Error(
                 'rest_not_logged_in',
                 'REST API access requires authentication.',
@@ -100,37 +128,83 @@ class Vigilante_Rest_Api_Security {
             );
         }
 
-        // Selective mode - allow plugin-compat endpoints and the user-managed
-        // "public" list, block anything in protected_endpoints, let everything
-        // else through.
-        if ( 'selective' === $mode ) {
-            if ( $this->is_plugin_compatibility_endpoint() ) {
-                return $result;
-            }
-
-            if ( $this->is_selective_public_endpoint() ) {
-                return $result;
-            }
-
-            if ( $this->is_protected_endpoint() ) {
-                return new WP_Error(
-                    'rest_forbidden',
-                    'This endpoint requires authentication.',
-                    array( 'status' => 403 )
-                );
-            }
+        if ( 'protected' === $verdict ) {
+            return new WP_Error(
+                'rest_forbidden',
+                'This endpoint requires authentication.',
+                array( 'status' => 403 )
+            );
         }
 
         return $result;
     }
 
     /**
-     * Check if current request is to a protected endpoint
+     * What a visitor without a session gets for a route under the current mode
      *
+     * The one answer behind restrict_rest_api() and test_endpoint_access(), so
+     * the test cannot say something the request does not do. Until 3.2.0 the
+     * test answered "requires authentication" for every route in
+     * authenticated_only mode, oEmbed and the compatible plugins included, and
+     * left the compatible plugins and the public list out of selective mode.
+     *
+     * - open: every route goes through.
+     * - authenticated_only: only the essentials (oEmbed, Site Health) and the
+     *   routes of the plugins switched on under plugin_compatibility. It does
+     *   not honour the public list of selective mode.
+     * - selective: the compatible plugins and the public list go through, what
+     *   is in protected_endpoints is refused, and everything else goes through.
+     *
+     * @since 3.2.0
+     *
+     * @param string $route Route, with its leading slash.
+     * @return string 'open', 'essential', 'compatibility', 'public',
+     *                'protected', 'requires_login' or 'not_protected'.
+     */
+    private function classify_route( $route ) {
+        $mode = $this->options['mode'] ?? 'selective';
+
+        if ( 'open' === $mode ) {
+            return 'open';
+        }
+
+        if ( 'authenticated_only' === $mode ) {
+            if ( $this->is_essential_endpoint( $route ) ) {
+                return 'essential';
+            }
+
+            if ( $this->is_plugin_compatibility_endpoint( $route ) ) {
+                return 'compatibility';
+            }
+
+            return 'requires_login';
+        }
+
+        if ( 'selective' === $mode ) {
+            if ( $this->is_plugin_compatibility_endpoint( $route ) ) {
+                return 'compatibility';
+            }
+
+            if ( $this->is_selective_public_endpoint( $route ) ) {
+                return 'public';
+            }
+
+            if ( $this->is_protected_endpoint( $route ) ) {
+                return 'protected';
+            }
+        }
+
+        return 'not_protected';
+    }
+
+    /**
+     * Check if a route is a protected endpoint
+     *
+     * @param string|null $route Route; the one of the current request when null.
      * @return bool
      */
-    private function is_protected_endpoint() {
-        $current_route = $this->get_current_route();
+    private function is_protected_endpoint( $route = null ) {
+        $current_route = null === $route ? $this->get_current_route() : $route;
 
         if ( empty( $current_route ) ) {
             return false;
@@ -138,8 +212,15 @@ class Vigilante_Rest_Api_Security {
 
         $protected = $this->options['protected_endpoints'] ?? array();
 
+        // Core dispatches a route regardless of case (the '@^...$@i' match of
+        // class-wp-rest-server.php:1172 in 7.1.5), so /WP/V2/USERS reaches
+        // /wp/v2/users. Until 3.2.0 this compared case for case, and any route
+        // of the list was served to a visitor who asked for it in capitals
+        // (third blind review of 3.2.0, round B).
+        $current_route = strtolower( $current_route );
+
         foreach ( $protected as $endpoint ) {
-            $endpoint = trim( $endpoint );
+            $endpoint = strtolower( trim( (string) $endpoint ) );
             if ( empty( $endpoint ) ) {
                 continue;
             }
@@ -160,10 +241,11 @@ class Vigilante_Rest_Api_Security {
      * Kept separate from plugin-compatibility so the two reasons for letting
      * a request through stay distinguishable.
      *
+     * @param string|null $route Route; the one of the current request when null.
      * @return bool
      */
-    private function is_selective_public_endpoint() {
-        $current_route = $this->get_current_route();
+    private function is_selective_public_endpoint( $route = null ) {
+        $current_route = null === $route ? $this->get_current_route() : $route;
         if ( empty( $current_route ) ) {
             return false;
         }
@@ -175,8 +257,12 @@ class Vigilante_Rest_Api_Security {
             array( 'rest_api_security', 'allowed_public_endpoints' )
         );
 
+        // Regardless of case, as core dispatches it and as the protected list
+        // is read (is_protected_endpoint()).
+        $current_route = strtolower( $current_route );
+
         foreach ( $allowed_public as $endpoint ) {
-            if ( strpos( $current_route, $endpoint ) === 0 ) {
+            if ( strpos( $current_route, strtolower( (string) $endpoint ) ) === 0 ) {
                 return true;
             }
         }
@@ -195,20 +281,21 @@ class Vigilante_Rest_Api_Security {
     }
 
     /**
-     * Check if the current route matches a known plugin-compatibility prefix
-     * (WooCommerce, Contact Form 7, Gravity Forms, WPForms, Elementor, Jetpack).
+     * Check if a route matches a known plugin-compatibility prefix
+     * (WooCommerce, Contact Form 7, Gravity Forms, WPForms, Elementor, Jetpack)
+     * or one of the public routes of the AyudaWP plugins.
      *
      * Only returns true when the corresponding compatibility toggle is on. Used
-     * by both is_plugin_allowed_endpoint() (selective mode) and
-     * is_allowed_unauthenticated_endpoint() (authenticated_only mode), so that
+     * by classify_route() in selective and in authenticated_only mode, so that
      * authenticated_only doesn't accidentally let public endpoints through but
      * still doesn't break installed e-commerce / form plugins that legitimately
      * call REST without a logged-in user.
      *
+     * @param string|null $route Route; the one of the current request when null.
      * @return bool
      */
-    private function is_plugin_compatibility_endpoint() {
-        $current_route = $this->get_current_route();
+    private function is_plugin_compatibility_endpoint( $route = null ) {
+        $current_route = null === $route ? $this->get_current_route() : $route;
 
         if ( empty( $current_route ) ) {
             return false;
@@ -258,35 +345,56 @@ class Vigilante_Rest_Api_Security {
             }
         }
 
+        // AyudaWP plugins (3.2.0): each public route whole, never the
+        // namespace. Core dispatches a route without its trailing slashes and
+        // regardless of case (rest_api_loaded(), wp-includes/rest-api.php:488,
+        // and the '@^...$@i' match of class-wp-rest-server.php:1172 in 7.1.5),
+        // so the route is compared the same way: what core sends to one of
+        // these routes goes through, and nothing else does.
+        if ( ! empty( $compatibility['ayudawp'] ) ) {
+            if ( in_array( strtolower( untrailingslashit( $current_route ) ), self::AYUDAWP_PUBLIC_ROUTES, true ) ) {
+                return true;
+            }
+        }
+
+        // AAWP (3.2.0): its public route, whole and compared the same way.
+        if ( ! empty( $compatibility['aawp'] ) ) {
+            if ( in_array( strtolower( untrailingslashit( $current_route ) ), self::AAWP_PUBLIC_ROUTES, true ) ) {
+                return true;
+            }
+        }
+
         return false;
     }
 
     /**
-     * Check if endpoint is allowed for unauthenticated access (basic needs)
+     * Check if a route is one of the essentials every mode lets through
      *
+     * oEmbed and Site Health. In authenticated_only mode, classify_route()
+     * lets through these and the compatible plugins, and nothing else: it does
+     * NOT honour the 'allowed_public_endpoints' list, which is the definition
+     * of what counts as public for the selective mode.
+     *
+     * @since 3.2.0 Split from is_allowed_unauthenticated_endpoint(), which
+     *              answered for the essentials and the compatible plugins
+     *              together.
+     *
+     * @param string $route Route.
      * @return bool
      */
-    private function is_allowed_unauthenticated_endpoint() {
-        $current_route = $this->get_current_route();
-
-        // Always allow these for basic functionality
+    private function is_essential_endpoint( $route ) {
         $always_allowed = array(
             '/oembed/',      // oEmbed for embeds
             '/wp-site-health/', // Site health
         );
 
         foreach ( $always_allowed as $endpoint ) {
-            if ( strpos( $current_route, $endpoint ) === 0 ) {
+            if ( strpos( $route, $endpoint ) === 0 ) {
                 return true;
             }
         }
 
-        // In authenticated_only mode we do NOT honour the 'allowed_public_endpoints'
-        // list — that list is the "what counts as public" definition for the
-        // selective mode. authenticated_only is meant to be strict, so only
-        // hard-coded essentials above plus compatibility endpoints from
-        // installed plugins are let through.
-        return $this->is_plugin_compatibility_endpoint();
+        return false;
     }
 
     /**
@@ -357,6 +465,15 @@ class Vigilante_Rest_Api_Security {
     /**
      * Test if a specific endpoint would be accessible
      *
+     * Answers from classify_route(), the same decision restrict_rest_api()
+     * takes for a request, so the two cannot disagree. The endpoint is read as
+     * a route: a missing leading slash is added, as get_current_route() does.
+     *
+     * @since 3.2.0 Reads the same decision as the request. Until then it said
+     *              "requires authentication" for every route in
+     *              authenticated_only mode and ignored the compatible plugins
+     *              and the public list in selective mode.
+     *
      * @param string $endpoint Endpoint to test.
      * @param bool   $authenticated Whether user is authenticated.
      * @return array Test result.
@@ -376,37 +493,21 @@ class Vigilante_Rest_Api_Security {
             return $result;
         }
 
-        $mode = $this->options['mode'] ?? 'selective';
+        $reasons = array(
+            'open'           => 'REST API is in open mode',
+            'essential'      => 'Endpoint is always open (oEmbed, Site Health)',
+            'compatibility'  => 'Endpoint of a plugin allowed under Plugin Compatibility',
+            'public'         => 'Endpoint is in the public list of selective mode',
+            'protected'      => 'Endpoint is protected',
+            'requires_login' => 'REST API requires authentication',
+            'not_protected'  => 'Endpoint is not protected',
+        );
 
-        if ( 'open' === $mode ) {
-            $result['allowed'] = true;
-            $result['reason'] = 'REST API is in open mode';
-            return $result;
-        }
+        $verdict = $this->classify_route( '/' . ltrim( (string) $endpoint, '/' ) );
 
-        if ( 'authenticated_only' === $mode ) {
-            $result['allowed'] = false;
-            $result['reason'] = 'REST API requires authentication';
-            return $result;
-        }
+        $result['allowed'] = ! in_array( $verdict, array( 'protected', 'requires_login' ), true );
+        $result['reason']  = $reasons[ $verdict ];
 
-        // Selective mode
-        $protected = $this->options['protected_endpoints'] ?? array();
-        
-        foreach ( $protected as $protected_endpoint ) {
-            $protected_endpoint = trim( $protected_endpoint );
-            if ( empty( $protected_endpoint ) ) {
-                continue;
-            }
-            if ( strpos( $endpoint, $protected_endpoint ) === 0 ) {
-                $result['allowed'] = false;
-                $result['reason'] = 'Endpoint is protected';
-                return $result;
-            }
-        }
-
-        $result['allowed'] = true;
-        $result['reason'] = 'Endpoint is not protected';
         return $result;
     }
 }

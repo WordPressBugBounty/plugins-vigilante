@@ -166,6 +166,12 @@ class Vigilante_Two_Factor_Email {
             return $user;
         }
 
+        // The session this browser already has open, met again when the login
+        // screen is loaded while logged in: it passed its second factor (B62).
+        if ( $this->is_session_already_open( $user, $username, $password ) ) {
+            return $user;
+        }
+
         /*
          * There is deliberately no "already verifying, let it through" shortcut
          * here any more. Until 2.11.0 a request carrying action=vigilante_2fa,
@@ -351,7 +357,7 @@ class Vigilante_Two_Factor_Email {
         }
 
         if ( ! $user_id ) {
-            wp_safe_redirect( wp_login_url() );
+            wp_safe_redirect( $this->login_screen_url() );
             exit;
         }
 
@@ -387,7 +393,7 @@ class Vigilante_Two_Factor_Email {
             set_transient( 'vigilante_2fa_error_' . $user_id, $result->get_error_message(), 60 );
 
             // Redirect back to login
-            wp_safe_redirect( add_query_arg( 'vigilante_2fa', '1', wp_login_url() ) );
+            wp_safe_redirect( add_query_arg( 'vigilante_2fa', '1', $this->login_screen_url() ) );
             exit;
         }
 

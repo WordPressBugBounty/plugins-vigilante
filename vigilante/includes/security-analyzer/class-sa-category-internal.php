@@ -1364,7 +1364,7 @@ class Vigilante_SA_Category_Internal {
             if ( $this->settings->is_module_enabled( 'file_integrity' ) && Vigilante_File_Integrity::is_scan_overdue( $last_scan, $frequency ) ) {
                 $args['detail'] = sprintf(
                     /* translators: %s: How long ago, such as "5 days" */
-                    __( 'The last file integrity scan that finished is from %s ago, and scans are scheduled. Either the scheduled tasks of WordPress are not running or the scans are not finishing: run one from File Integrity.', 'vigilante' ),
+                    __( 'The last file integrity scan that finished is from %s ago, and scans are scheduled. Either the scheduled tasks of WordPress are not running, or the scans do not finish or cannot save their result: run one from File Integrity.', 'vigilante' ),
                     human_time_diff( $last_scan )
                 );
                 return Vigilante_SA_Check_Result::warn( $args );

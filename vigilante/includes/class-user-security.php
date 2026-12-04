@@ -2811,15 +2811,23 @@ class Vigilante_User_Security {
     /**
      * Refuse REST API requests from a user whose password has expired
      *
+     * Only an earlier refusal is kept. Anything else, «true» included, is
+     * decided with the user WordPress identified for the request: a plugin
+     * that authenticates REST requests on its own (JWT, OAuth) and answers
+     * true before priority 20 let an account with an expired password through
+     * until 3.2.0 (B70). Core answers later: application passwords in 90 and
+     * the cookie check in 100 (wp-includes/default-filters.php:345-346 in
+     * WordPress 7.1.5), so they never reach here with a decision.
+     *
      * @since 2.11.9
      *
      * @param WP_Error|null|true $result Result of the earlier authentication checks.
      * @return WP_Error|null|true
      */
     public function block_expired_password_rest( $result ) {
-        // Leave any decision another check already made, and do not act on
-        // logged-out requests to public endpoints.
-        if ( null !== $result && false !== $result ) {
+        // An earlier refusal stands. A logged-out request keeps whatever it
+        // had, so public endpoints are not touched.
+        if ( is_wp_error( $result ) ) {
             return $result;
         }
 

@@ -3,7 +3,7 @@
  * Plugin Name: Vigilant - 100% Free Security Suite: Firewall, 2FA, Login, Headers, Scanner…
  * Plugin URI: https://servicios.ayudawp.com
  * Description: Complete security solution for WordPress. Firewall, 2FA, security headers, login protection, file integrity monitoring, activity logging and more.
- * Version: 3.1.1
+ * Version: 3.2.0
  * Author: Fernando Tellado
  * Author URI: https://ayudawp.com
  * Text Domain: vigilante
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Plugin constants
  */
-define( 'VIGILANTE_VERSION', '3.1.1' );
+define( 'VIGILANTE_VERSION', '3.2.0' );
 define( 'VIGILANTE_PLUGIN_FILE', __FILE__ );
 define( 'VIGILANTE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'VIGILANTE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -677,8 +677,9 @@ final class Vigilante_Main {
      */
     public function maybe_sync_server_files() {
         $pending = (bool) get_option( 'vigilante_server_files_pending' );
+        $moved   = $this->server_files_scheme_moved();
 
-        if ( ! $pending && VIGILANTE_VERSION === get_option( 'vigilante_server_files_version' ) ) {
+        if ( ! $pending && ! $moved && VIGILANTE_VERSION === get_option( 'vigilante_server_files_version' ) ) {
             return;
         }
 
@@ -891,18 +892,92 @@ final class Vigilante_Main {
         $this->mark_server_files_synced();
 
         if ( $rewrote && ! $incomplete && ! $unreadable && $this->activity_log ) {
+            // Said apart when only the address moved (B56), as the version did not change.
+            $by_address = $moved && ! $pending && VIGILANTE_VERSION === $wrote_last;
             $this->activity_log->log(
                 'system',
-                'server_rules_refreshed',
-                sprintf(
-                    /* translators: %s: plugin version. */
-                    __( 'The .htaccess rules were rewritten to match Vigilant %s.', 'vigilante' ),
-                    VIGILANTE_VERSION
-                ),
+                $by_address ? 'server_rules_address_changed' : 'server_rules_refreshed',
+                $by_address
+                    ? sprintf(
+                        /* translators: %s: the start of the site address, http:// or https://. */
+                        __( 'The .htaccess rules were rewritten because the site address now starts with %s.', 'vigilante' ),
+                        self::home_scheme() . '://'
+                    )
+                    : sprintf(
+                        /* translators: %s: plugin version. */
+                        __( 'The .htaccess rules were rewritten to match Vigilant %s.', 'vigilante' ),
+                        VIGILANTE_VERSION
+                    ),
                 array( 'version' => VIGILANTE_VERSION ),
                 'info'
             );
         }
+    }
+
+    /**
+     * The scheme of the stored site address: 'https' or 'http'
+     *
+     * The same reading as Vigilante_Security_Headers::site_address_is_https(),
+     * which decides whether upgrade-insecure-requests goes into the block (B51).
+     *
+     * @since 3.2.0
+     *
+     * @return string
+     */
+    public static function home_scheme() {
+        return 0 === strpos( (string) get_option( 'home' ), 'https://' ) ? 'https' : 'http';
+    }
+
+    /**
+     * Whether the site address changed scheme since the .htaccess was synced
+     *
+     * Since B51 the Security Headers block depends on the stored address, but
+     * until 3.2.0 it was only refreshed by a new version or a save. A site moved
+     * to https without saving the Headers tab, or a clone or staging copy with
+     * the .htaccess copied and its home in http, kept the previous rules, and
+     * going from https to http brought B51 back (B56, found by the fifth blind
+     * round of 3.0.2). The scheme is recorded when the server files are synced
+     * and when the Headers block is written, and a change counts as a pending
+     * sync.
+     *
+     * Asked only on an administrator's screen, where the address is the one
+     * the site declares. A visitor's request can carry a home address filtered
+     * for that request (one domain per language, a WP_HOME built from the
+     * request), and the first version of this check, run on every request, was
+     * fooled that way: on 3 Dec 2026 a test scaffold that filters home in
+     * memory made it write upgrade-insecure-requests into the .htaccess of a
+     * site still on http, and the hourly cap then kept that block in place.
+     * Not in scheduled tasks either: anyone can request wp-cron.php, which
+     * defines DOING_CRON and loads WordPress, init included, before it looks
+     * at its lock (wp-cron.php:42-47 in 7.1.5), so the visitor chose the
+     * scheme there too (B154, blind rounds B and C of 3.2.0). The cap stays,
+     * against an administrator who reaches the dashboard over both schemes.
+     * Nothing recorded yet (a site that has not synced since 3.2.0) is not a
+     * change: the version sync records it.
+     *
+     * @since 3.2.0
+     *
+     * @return bool
+     */
+    private function server_files_scheme_moved() {
+        if ( ! is_admin() || wp_doing_ajax() || ! current_user_can( 'manage_options' ) ) {
+            return false;
+        }
+
+        $stored = get_option( 'vigilante_server_files_scheme' );
+
+        if ( ! is_string( $stored ) || '' === $stored || self::home_scheme() === $stored ) {
+            return false;
+        }
+
+        if ( (int) get_option( 'vigilante_server_files_scheme_after' ) > time() ) {
+            return false;
+        }
+
+        // Autoloaded: those same requests read it while the two differ.
+        update_option( 'vigilante_server_files_scheme_after', time() + HOUR_IN_SECONDS, true );
+
+        return true;
     }
 
     /**
@@ -914,6 +989,9 @@ final class Vigilante_Main {
         update_option( 'vigilante_server_files_version', VIGILANTE_VERSION );
         delete_option( 'vigilante_server_files_pending' );
         delete_option( 'vigilante_server_files_retry_after' );
+        // Read by server_files_scheme_moved() on every dashboard screen of an
+        // administrator, so autoloaded (B56, 3.2.0).
+        update_option( 'vigilante_server_files_scheme', self::home_scheme(), true );
     }
 
     /**

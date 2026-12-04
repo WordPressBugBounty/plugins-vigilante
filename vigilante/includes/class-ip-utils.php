@@ -1164,6 +1164,69 @@ class Vigilante_IP_Utils {
     }
 
     /**
+     * Whether the visitor reached the site over HTTPS
+     *
+     * is_ssl() only sees the connection that reaches PHP. Behind a proxy that
+     * ends the TLS and talks to the server over http (Cloudflare in Flexible
+     * mode, a load balancer), that connection is http while the visitor's is
+     * https, and a redirect to https loops for ever (B105). The proxy says so
+     * in X-Forwarded-Proto, and the header is believed only when the
+     * connection comes from a proxy trusted by the rule the client address
+     * uses (see forwarded_proto_is_https()), so a visitor who reaches PHP
+     * directly cannot use it.
+     *
+     * Only decides whether Vigilant leaves a request alone: no redirect, and
+     * the mixed content fixes run. It never sends anybody elsewhere.
+     *
+     * @since 3.2.0
+     *
+     * @return bool
+     */
+    public static function request_is_https() {
+        if ( is_ssl() ) {
+            return true;
+        }
+
+        $remote = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+        $proto  = isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) ) : '';
+
+        return self::forwarded_proto_is_https( $remote, $proto, self::trusted_proxies() );
+    }
+
+    /**
+     * Whether an X-Forwarded-Proto value can be believed and says https
+     *
+     * The peer has to be a proxy trusted as for the client address
+     * (peer_is_trusted_proxy()): an address in the trusted proxies list,
+     * one of Cloudflare's ranges, since Cloudflare sends this header as it
+     * sends CF-Connecting-IP, or, with no list, the site's own network.
+     * Proxies in a chain add their value at the end, so the last one is the
+     * one the trusted peer wrote.
+     *
+     * @since 3.2.0
+     *
+     * @param string   $remote          REMOTE_ADDR of the request.
+     * @param string   $proto           X-Forwarded-Proto as received, '' for none.
+     * @param string[] $trusted_proxies Configured proxy IPs/CIDRs.
+     * @return bool
+     */
+    public static function forwarded_proto_is_https( $remote, $proto, $trusted_proxies ) {
+        $remote = trim( (string) $remote );
+
+        if ( '' === trim( (string) $proto ) || ! filter_var( $remote, FILTER_VALIDATE_IP ) ) {
+            return false;
+        }
+
+        $values = explode( ',', (string) $proto );
+
+        if ( 'https' !== strtolower( trim( (string) end( $values ) ) ) ) {
+            return false;
+        }
+
+        return self::peer_is_trusted_proxy( $remote, 'cf-connecting-ip', is_array( $trusted_proxies ) ? $trusted_proxies : array() );
+    }
+
+    /**
      * The request target as the client wrote it: path and query, with the
      * percent-encoding and the UTF-8 bytes intact.
      *

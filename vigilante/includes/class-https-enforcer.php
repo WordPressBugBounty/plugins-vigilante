@@ -91,8 +91,11 @@ class Vigilante_Https_Enforcer {
      * Redirect HTTP requests to HTTPS
      */
     public function redirect_to_https() {
-        // Skip if already HTTPS
-        if ( is_ssl() ) {
+        // Skip if the visitor already came over HTTPS, also through a trusted
+        // proxy that talks to the server over http: with is_ssl() alone, a
+        // site behind Cloudflare in Flexible mode looped (B105, 3.2.0). The
+        // other guards of this class read the same answer.
+        if ( Vigilante_IP_Utils::request_is_https() ) {
             return;
         }
 
@@ -283,7 +286,7 @@ class Vigilante_Https_Enforcer {
      * @since 2.9.3
      */
     public function emit_upgrade_insecure_requests() {
-        if ( ! is_ssl() || headers_sent() ) {
+        if ( ! Vigilante_IP_Utils::request_is_https() || headers_sent() ) {
             return;
         }
 
@@ -294,7 +297,7 @@ class Vigilante_Https_Enforcer {
      * Start output buffering to fix mixed content
      */
     public function start_output_buffer() {
-        if ( ! is_ssl() ) {
+        if ( ! Vigilante_IP_Utils::request_is_https() ) {
             return;
         }
 
@@ -417,7 +420,7 @@ class Vigilante_Https_Enforcer {
      * @return string
      */
     public function fix_url_scheme( $url ) {
-        if ( empty( $url ) || ! is_ssl() ) {
+        if ( empty( $url ) || ! Vigilante_IP_Utils::request_is_https() ) {
             return $url;
         }
 
@@ -439,7 +442,7 @@ class Vigilante_Https_Enforcer {
      * @return string
      */
     public function fix_content_urls( $content ) {
-        if ( empty( $content ) || ! is_ssl() ) {
+        if ( empty( $content ) || ! Vigilante_IP_Utils::request_is_https() ) {
             return $content;
         }
 

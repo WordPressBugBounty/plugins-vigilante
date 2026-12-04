@@ -324,10 +324,28 @@ class Vigilante_Settings {
                     '/wp/v2/tags',
                     '/oembed/',
                 ),
+                // Routes of these plugins that visitors without a session reach
+                // in authenticated_only mode (and that skip protected_endpoints
+                // in selective mode): Vigilante_Rest_Api_Security::is_plugin_compatibility_endpoint().
+                // Every key is here, on or off, because the REST API tab prints
+                // one box per key and the save reads a key the form does not
+                // carry as unticked (3.2.0: until then the tab printed none, and
+                // Gravity Forms, WPForms and Jetpack could not be switched on).
+                // 'ayudawp' (3.2.0) is on like the other three because the
+                // routes it lets through are each limited by its own plugin;
+                // a site already in authenticated_only gets it on update,
+                // since the stored settings are merged over these. 'aawp'
+                // (3.2.0) is off: anyone can call its route, and each call can
+                // make requests to geolocation services (Fernando, 3 Dec 2026).
                 'plugin_compatibility'   => array(
                     'woocommerce'         => true,
                     'contact_form_7'      => true,
+                    'gravity_forms'       => false,
+                    'wpforms'             => false,
                     'elementor'           => true,
+                    'jetpack'             => false,
+                    'ayudawp'             => true,
+                    'aawp'                => false,
                 ),
             ),
 

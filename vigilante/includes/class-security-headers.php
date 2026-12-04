@@ -77,6 +77,11 @@ class Vigilante_Security_Headers {
         $result = $manager->add_block( self::MARKER_START, self::MARKER_END, $rules, 'top', $automatic );
 
         if ( true === $result ) {
+            // The scheme this block was written with, so a later change of the
+            // site address is seen as a pending sync (B56, 3.2.0,
+            // Vigilante_Main::server_files_scheme_moved()).
+            update_option( 'vigilante_server_files_scheme', $this->site_address_is_https() ? 'https' : 'http', true );
+
             /** This action is documented in class-wpconfig-security.php */
             do_action( 'vigilante_critical_file_written', '.htaccess' );
         }

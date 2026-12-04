@@ -249,6 +249,28 @@
     font-weight: 600;
 }
 
+/* A tab where nothing is this site's, on a site of a migrated network:
+   dimmed but still clickable, the way VigIA dims a tab it cedes (3.2.0,
+   Vigilante_Admin::tab_is_network_only()). */
+.vigilante-nav-tabs .vigilante-tab-network {
+    opacity: 0.55;
+}
+
+.vigilante-nav-tabs .vigilante-tab-network:hover,
+.vigilante-nav-tabs .vigilante-tab-network:focus {
+    opacity: 0.8;
+}
+
+.vigilante-nav-tabs .vigilante-tab-network-icon.dashicons {
+    font-size: 14px;
+    width: 14px;
+    height: 14px;
+    line-height: 1.4;
+    vertical-align: text-top;
+    margin-left: 3px;
+    opacity: 0.7;
+}
+
 /* Disabled Module Notice */
 .vigilante-module-disabled-notice {
     margin: 0 20px 20px 20px !important;
@@ -4606,17 +4628,54 @@
     margin: 0.5em 0;
 }
 
-/* Network settings seen from a site: read-only and legible, not dimmed. */
+/* Network settings seen from a site: dimmed, so that they do not ask for a
+   click, and with their value still there to read (N1, Fernando, 23 Nov and
+   3 Dec 2026). In 3.1.0 they were left read-only and not dimmed, and the
+   switches looked as if they worked. The two whitelists of the main site are
+   locked by the rights of the user, not by the network: they stay as they
+   are. The HTML already prints these controls disabled. */
 .vigilante-context-site .vigilante-settings-section:has(h2 .vigilante-scope-badge--network):not(:has(.vigilante-scope-badge--site)) {
     background: #f6f7f7;
 }
 
-.vigilante-context-site .vigilante-settings-form input:disabled,
-.vigilante-context-site .vigilante-settings-form select:disabled,
-.vigilante-context-site .vigilante-settings-form textarea:disabled {
-    opacity: 1;
-    color: #50575e;
+.vigilante-context-site .vigilante-settings-form :is(input, select, textarea):disabled:not(#vigilante-f-firewall-ip-whitelist, #vigilante-f-firewall-ua-whitelist) {
+    opacity: 0.45;
     cursor: not-allowed;
+}
+
+.vigilante-context-site label:has(> input:disabled:not([type="hidden"])) {
+    color: #787c82;
+    cursor: not-allowed;
+}
+
+/* The switches: the checkbox is hidden, and the slider looked the same
+   whether it could be used or not. Grey, with the knob where it is. */
+.vigilante-context-site .vigilante-toggle:has(input:disabled),
+.vigilante-context-site .vigilante-toggle input:disabled + .vigilante-toggle-slider {
+    cursor: not-allowed;
+}
+
+.vigilante-context-site .vigilante-toggle input:disabled + .vigilante-toggle-slider {
+    background-color: #dcdcde;
+}
+
+.vigilante-context-site .vigilante-toggle input:checked:disabled + .vigilante-toggle-slider {
+    background-color: #a7aaad;
+}
+
+/* The modules of the dashboard: «enabled» is green, and here it is the
+   network's to change. The dot still says whether it is on. */
+.vigilante-context-site .vigilante-module-item:has(.vigilante-toggle input:disabled) {
+    background: #f6f7f7;
+    border-color: #dcdcde;
+}
+
+.vigilante-context-site .vigilante-module-item:has(.vigilante-toggle input:disabled) .vigilante-module-name {
+    color: #50575e;
+}
+
+.vigilante-context-site .vigilante-module-item:has(.vigilante-toggle input:disabled) .vigilante-module-desc {
+    color: #787c82;
 }
 
 /* Tables of sites of the network admin (R1 and R3). */
@@ -4829,4 +4888,65 @@
         margin-top: 0;
         align-self: center;
     }
+}
+
+/* Moving the site to HTTPS: the four steps of the Security Headers tab, each
+   with its state (3.2.0, mockup approved on 3 Dec 2026). The mark is
+   decorative: the text of each step says its state in words. */
+/* Information, not a setting: a grey panel, without the coloured edge of a
+   notice (Fernando, 4 Dec 2026; on 3 Dec it had gone without any box). */
+.vigilante-https-steps {
+    background: #f6f7f7;
+    border: 1px solid #dcdcde;
+    border-radius: 4px;
+    padding: 12px 14px;
+    margin: 8px 0 16px;
+    max-width: 820px;
+}
+
+.vigilante-https-steps p {
+    margin: 0 0 6px;
+}
+
+.vigilante-https-steps ol {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+}
+
+.vigilante-https-steps li {
+    display: grid;
+    grid-template-columns: 22px 1fr;
+    gap: 8px;
+    margin: 0 0 8px;
+}
+
+.vigilante-https-steps li:last-child {
+    margin-bottom: 0;
+}
+
+.vigilante-https-step-mark {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    display: inline-grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    color: #fff;
+    background: #c3c4c7;
+    margin-top: 1px;
+}
+
+.vigilante-https-step-ok .vigilante-https-step-mark {
+    background: #00a32a;
+}
+
+.vigilante-https-step-todo .vigilante-https-step-mark {
+    background: #dba617;
+}
+
+.vigilante-https-step-wait {
+    color: #646970;
 }

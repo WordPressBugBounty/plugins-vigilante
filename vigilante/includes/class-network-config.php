@@ -792,7 +792,7 @@ class Vigilante_Network_Config {
         // The state of the self-protection check too (PLAN 4.1): the main site's
         // becomes the network's, and the other sites' are left and no longer read.
         // And Under Attack's, which hardens the network settings (3.4).
-        foreach ( array( 'vigilante_last_integrity_results', 'vigilante_last_integrity_scan', 'vigilante_plugin_status_state', 'vigilante_plugin_status_last_check', 'vigilante_ignored_closed_plugins', 'vigilante_self_integrity_state', 'vigilante_under_attack_mode' ) as $name ) {
+        foreach ( array( 'vigilante_last_integrity_results', 'vigilante_last_integrity_scan', 'vigilante_update_leftovers_kept', 'vigilante_plugin_status_state', 'vigilante_plugin_status_last_check', 'vigilante_ignored_closed_plugins', 'vigilante_self_integrity_state', 'vigilante_under_attack_mode' ) as $name ) {
             $value = get_option( $name, null );
 
             if ( null === $value ) {
