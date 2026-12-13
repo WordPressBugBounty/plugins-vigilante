@@ -90,6 +90,9 @@ class Vigilante_Rest_Api_Security {
         // Apply REST API restrictions
         add_filter( 'rest_authentication_errors', array( $this, 'restrict_rest_api' ), 99 );
 
+        // The same verdict for each request inside a batch (B159, 3.2.1).
+        add_filter( 'rest_pre_dispatch', array( $this, 'restrict_batch_subrequest' ), 10, 3 );
+
         // Block user enumeration
         if ( ! empty( $this->options['block_user_enumeration'] ) ) {
             add_filter( 'rest_endpoints', array( $this, 'restrict_user_endpoints' ) );
@@ -137,6 +140,85 @@ class Vigilante_Rest_Api_Security {
         }
 
         return $result;
+    }
+
+    /**
+     * Apply the verdict of restrict_rest_api() to each request inside a batch
+     *
+     * rest_authentication_errors runs once per HTTP request, for the route of
+     * the batch (/batch/v1), and the batch then dispatches its requests itself,
+     * each through rest_pre_dispatch (serve_batch_request_v1(),
+     * class-wp-rest-server.php:2051 in 7.2). In selective mode a visitor could
+     * reach a route of the protected list inside a batch (B159, round D of the
+     * blind review of 3.2.0, already in 3.1.x). Only routes that declare
+     * allow_batch and only writes get there, so it mattered for a route of a
+     * plugin that accepts anonymous writes in a batch. Only while serving a
+     * batch over HTTP: a rest_do_request() made by the site itself is not a
+     * visitor's request and is left as before.
+     *
+     * @since 3.2.1
+     *
+     * @param mixed           $result  Response so far; null to go on.
+     * @param WP_REST_Server  $server  Server.
+     * @param WP_REST_Request $request The request being dispatched.
+     * @return mixed
+     */
+    public function restrict_batch_subrequest( $result, $server, $request ) {
+        // Core goes on to the handler whenever the answer is empty
+        // (class-wp-rest-server.php:2053 in 7.2), not only when it is null, so
+        // a filter before this one that returns false must not let a protected
+        // route through (blind round B of 3.2.1).
+        if ( ! empty( $result ) || is_user_logged_in() || ! ( $request instanceof WP_REST_Request ) || ! defined( 'REST_REQUEST' ) || ! REST_REQUEST ) {
+            return $result;
+        }
+
+        if ( ! self::is_batch_route( $this->get_current_route() ) ) {
+            return $result;
+        }
+
+        $route = (string) $request->get_route();
+
+        if ( self::is_batch_route( $route ) ) {
+            return $result;
+        }
+
+        $verdict = $this->classify_route( $route );
+
+        /*
+         * As a response, not as a WP_Error: inside a batch, core hands what this
+         * filter returns to rest_post_dispatch without converting an error
+         * (class-wp-rest-server.php:2085 in 7.2), and a callback of core typed
+         * for a response there (_wp_connectors_rest_settings_dispatch(),
+         * connectors.php:698) ends the whole request with a fatal error.
+         * Measured on 12 Dec 2026 with the first version of this fix.
+         */
+        if ( 'requires_login' === $verdict ) {
+            return rest_convert_error_to_response( new WP_Error( 'rest_not_logged_in', 'REST API access requires authentication.', array( 'status' => 401 ) ) );
+        }
+
+        if ( 'protected' === $verdict ) {
+            return rest_convert_error_to_response( new WP_Error( 'rest_forbidden', 'This endpoint requires authentication.', array( 'status' => 403 ) ) );
+        }
+
+        return $result;
+    }
+
+    /**
+     * Whether a route is the one of the batch, read as core matches it
+     *
+     * Core compares a route with '@^' . $route . '$@i'
+     * (class-wp-rest-server.php:1388 in 7.2), and that $ also matches before
+     * a final line break, so /batch/v1%0A serves the batch as well. Compared
+     * as a string it was not the batch, and its requests went unchecked
+     * (blind round B of 3.2.1).
+     *
+     * @since 3.2.1
+     *
+     * @param string $route Route.
+     * @return bool
+     */
+    private static function is_batch_route( $route ) {
+        return 1 === preg_match( '@^/batch/v1$@i', untrailingslashit( (string) $route ) );
     }
 
     /**

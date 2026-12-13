@@ -1044,6 +1044,25 @@
     min-height: 28px;
 }
 
+/* The same pager below a table, only with more than one page (P1, 3.2.1).
+   Its gap only when it holds buttons: empty, it takes no room. The gap rule
+   names the two classes of the File Integrity wrap, or the margin: 0 here
+   wins over it (0,2,0 against 0,1,1, measured in the bench). */
+.vigilante-fi-pagination-wrap.vigilante-fi-pagination-bottom {
+    margin: 0;
+    min-height: 0;
+}
+
+.vigilante-log-pagination-bottom {
+    display: flex;
+    justify-content: flex-end;
+}
+
+.vigilante-fi-pagination-wrap.vigilante-fi-pagination-bottom:has(button),
+.vigilante-log-pagination-bottom:has(button) {
+    margin-top: 8px;
+}
+
 /* File integrity bulk action bar (above each scan results table) */
 .vigilante-fi-bulk-bar {
     display: flex;
@@ -4697,6 +4716,15 @@
     display: inline-flex;
     gap: 6px;
     align-items: center;
+}
+
+/* The pager below a table of sites: only with more than one page (P1, 3.2.1). */
+.vigilante-sites-tablenav-bottom {
+    margin: 6px 0 0;
+}
+
+.vigilante-sites-tablenav-bottom .vigilante-sites-pager:not(.vigilante-sites-pager--pages) {
+    display: none;
 }
 
 .vigilante-pill {

@@ -142,6 +142,17 @@ trait Vigilante_Two_Factor_Session {
      */
     private $pending_opened_here = false;
 
+    /**
+     * Account whose open session met the login screen in this request (B156, 3.2.1).
+     *
+     * Set by note_session_already_open() for an account this class asks the
+     * code of; finish_pending_on_login_screen() sends it on without a new
+     * session.
+     *
+     * @var int
+     */
+    private $open_session_user = 0;
+
     // =========================================================================
     // Names
     // =========================================================================
@@ -363,6 +374,93 @@ trait Vigilante_Two_Factor_Session {
     }
 
     /**
+     * Remember that the session already open was let through (B156)
+     *
+     * Only for an account this class would ask the code of: for any other
+     * account the login screen does what core does.
+     *
+     * @since 3.2.1
+     *
+     * @param WP_User $user   The account of the auth cookie.
+     * @param string  $method Second factor of this class: totp or email.
+     */
+    private function note_session_already_open( $user, $method ) {
+        if ( $this->user_requires_2fa( $user ) && $this->handles_second_factor( $user, $method ) ) {
+            $this->open_session_user = (int) $user->ID;
+        }
+    }
+
+    /**
+     * What the session already open gets on wp-login.php (B156)
+     *
+     * Returning the account to wp_signon() makes core issue another auth cookie
+     * and fire wp_login (wp-includes/user.php:115 and :138 in 7.2), so whoever
+     * holds a stolen auth cookie got a second session out of a POST with no
+     * credentials, one that is not closed with the stolen one and does not go
+     * through the limit of sessions. That is what core does without a second
+     * factor; with one, 3.1 asked for the code, and 3.2.0 made it like core
+     * with B62 (found by blind round A of 3.2.0).
+     *
+     * Called last on authenticate, so a plugin that refuses the login before
+     * PHP_INT_MAX still does; one hooked at PHP_INT_MAX after Vigilant is
+     * skipped on wp-login.php, where nothing is issued and the cookie was
+     * already valid. On wp-login.php the visitor is sent where core
+     * would send them, with no new session: the requested redirect_to on this
+     * site, through the login_redirect filter, or the dashboard core picks for
+     * the account (wp-login.php:1349 and :1401-1415 in 7.2). With reauth=1, or in the
+     * re-login window, core's own answer to a load with no credentials, so
+     * wp-login.php shows its form, clears the cookie when reauth asks for it
+     * and announces no failed login (empty_username is one of the codes
+     * wp_authenticate() does not announce). Anywhere else the account goes on
+     * as in 3.2.0: core issues it a session, as it does without a second
+     * factor. The WooCommerce login refuses an empty username before it calls
+     * wp_signon(), but not one that sanitize_user() empties (%41, a tag): what
+     * stands in the way there is its nonce, which a visitor with only the
+     * cookie does not get printed (blind round A of 3.2.1, no path found).
+     * Core's admin email confirmation is not
+     * added here: it waits for the next login with a password.
+     *
+     * @since 3.2.1
+     *
+     * @param WP_User $user The account of the auth cookie.
+     * @return WP_Error Only for reauth and the re-login window; otherwise it redirects and exits.
+     */
+    private function session_already_open_outcome( $user ) {
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read as wp-login.php reads them (wp-login.php:564 and :1310 in 7.2); they only choose between the form and a redirect, never who is logged in.
+        if ( ! empty( $_REQUEST['reauth'] ) || isset( $_REQUEST['interim-login'] ) ) {
+            $error = new WP_Error( 'empty_username', '' );
+            $error->add( 'empty_password', '' );
+            return $error;
+        }
+
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Validated against the site by wp_safe_redirect(), as wp-login.php does with it.
+        $requested = ( isset( $_REQUEST['redirect_to'] ) && is_string( $_REQUEST['redirect_to'] ) ) ? esc_url_raw( wp_unslash( $_REQUEST['redirect_to'] ) ) : '';
+        $to        = '' !== $requested ? $requested : admin_url();
+
+        /** This filter is documented in wp-login.php */
+        $to = apply_filters( 'login_redirect', $to, $requested, $user ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core filter, applied as wp-login.php applies it (:1349 in 7.2).
+
+        // The dashboard core picks is built by core, possibly on the main site
+        // of the network, and core sends it with wp_redirect(); the requested
+        // address goes through wp_safe_redirect(), as in wp-login.php.
+        if ( empty( $to ) || 'wp-admin/' === $to || admin_url() === $to ) {
+            if ( is_multisite() && ! get_active_blog_for_user( $user->ID ) && ! is_super_admin( $user->ID ) ) {
+                $to = user_admin_url();
+            } elseif ( is_multisite() && ! $user->has_cap( 'read' ) ) {
+                $to = get_dashboard_url( $user->ID );
+            } elseif ( ! $user->has_cap( 'edit_posts' ) ) {
+                $to = $user->has_cap( 'read' ) ? admin_url( 'profile.php' ) : home_url();
+            }
+
+            wp_redirect( $to ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect -- An address built by core for this account, sent as wp-login.php sends it (wp-login.php:1411 in 7.2).
+            exit;
+        }
+
+        wp_safe_redirect( $to );
+        exit;
+    }
+
+    /**
      * On wp-login.php, go on to the code form instead of failing the login (B103)
      *
      * check_2fa_requirement() returns a WP_Error to stop the login, and
@@ -383,13 +481,37 @@ trait Vigilante_Two_Factor_Session {
      * the WP_Error, which is what stops them, and REST and XML-RPC never open a
      * session, so they still refuse.
      *
+     * The exit also skips any filter another plugin hooks on authenticate at
+     * PHP_INT_MAX after Vigilant (B160): ending the request here is what keeps
+     * wp_login_failed from firing, and nothing runs later before it.
+     *
      * @since 3.2.0
      *
      * @param WP_User|WP_Error|null $user Outcome of the authenticate filter so far.
      * @return WP_User|WP_Error|null
      */
     public function finish_pending_on_login_screen( $user ) {
-        if ( ! $this->pending_opened_here || ! did_action( 'login_init' ) || $this->is_api_request() ) {
+        // What this pass of the authenticate filter left noted, and nothing for
+        // the next one in the same request (B160, 3.2.1). The two refusals with
+        // the same error code that open no session (an app that cannot be read,
+        // an API login) only reach the redirect below with a session opened in
+        // this same pass, which is the one the code form is for.
+        $opened    = $this->pending_opened_here;
+        $open_user = $this->open_session_user;
+
+        $this->pending_opened_here = false;
+        $this->open_session_user   = 0;
+
+        if ( ! did_action( 'login_init' ) || $this->is_api_request() ) {
+            return $user;
+        }
+
+        // The session already open, still the outcome after every other filter (B156).
+        if ( $open_user && $user instanceof WP_User && (int) $user->ID === $open_user ) {
+            return $this->session_already_open_outcome( $user );
+        }
+
+        if ( ! $opened ) {
             return $user;
         }
 
@@ -405,6 +527,14 @@ trait Vigilante_Two_Factor_Session {
         }
 
         $args = array( 'vigilante_2fa' => '1' );
+
+        // wp-login.php clears the auth cookie when reauth=1 shows its form
+        // (wp-login.php:1475 in 7.2), past the point where this request ends,
+        // so it is done here (B160, 3.2.1). The verification issues its own.
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read as wp-login.php reads it (:1310); it only clears the cookie of the session being re-authenticated.
+        if ( ! empty( $_REQUEST['reauth'] ) ) {
+            wp_clear_auth_cookie();
+        }
 
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Keeps the modal re-login layout, read as wp-login.php reads it (wp-login.php:568); decides nothing else.
         if ( isset( $_REQUEST['interim-login'] ) ) {

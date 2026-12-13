@@ -4,7 +4,7 @@ Tags: security, firewall, 2fa, malware, scanner
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.2.0
+Stable tag: 3.2.1
 License: GPL v2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -248,7 +248,7 @@ Most WordPress security plugins reserve their best features for paid plans. Vigi
 
 We maintain a detailed feature comparison between Vigilant and other popular security plugins (Wordfence, Solid Security, AIOS, Sucuri, SG Security). See what each offers in its free version and where Vigilant fills the gaps.
 
-&rarr; [View the full comparison](https://vigilante.works/comparison.html)
+&rarr; View the full comparison: [English](https://vigilante.works/comparison.html) · [Español](https://vigilante.works/es/comparativa.html)
 
 == Installation ==
 
@@ -365,9 +365,11 @@ Yes. Vigilant reads the `X-Forwarded-Proto` header the proxy sends, so a visitor
 With Cloudflare in Flexible mode, the link between Cloudflare and your server is plain HTTP:
 
 * Best: switch Cloudflare to Full (strict), with a certificate on your server.
-* If you stay on Flexible and other plugins loop too, add this to `wp-config.php`, above the "stop editing" line:
+* If you stay on Flexible, other plugins loop too, and your server only accepts connections from Cloudflare, add this to `wp-config.php`, above the "stop editing" line:
 
 `if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) && false !== strpos( $_SERVER['HTTP_X_FORWARDED_PROTO'], 'https' ) ) { $_SERVER['HTTPS'] = 'on'; }`
+
+That line believes the header whoever sends it. If your server also answers directly, anyone can send it and WordPress will take a plain HTTP request as HTTPS. In that case, use Full (strict).
 
 The "Moving the site to HTTPS" box in the Security Headers tab shows the four steps and which ones are done.
 
@@ -592,6 +594,18 @@ Tokens, hashes and wallet addresses almost always pass: the rule only blocks a `
 
 == Changelog ==
 
+= 3.2.1 =
+Fixes the hidden login with WordPress in its own folder, the network settings page while it is set up, batch REST requests in Selective mode and a second session from the login form. Pagination below long tables, and clearer text for DISALLOW_FILE_MODS.
+
+* Improved: long tables show their pagination below the table too, when there is more than one page: File Integrity, the blocked IPs of Login Security, active sessions, the audit log and the sites of a network. Using it from below scrolls back up to the top of the table when it is out of view.
+* Improved: the Disable File Modifications setting now says what DISALLOW_FILE_MODS does: it blocks installing, updating and deleting plugins, themes, translations and WordPress itself from the dashboard, and the file editors. Its warning adds that neither this option nor the one above stops a plugin from writing files, which depends on the file permissions of your server.
+* Fix: the hidden login did not work when WordPress lives in its own folder, with a WordPress Address such as example.com/wp and a Site Address of example.com. The login screen opened, but sending the password gave a 404, and the two-factor screens did the same. The address is also read more strictly now, so a login slug that starts like the folder of the site is no longer misread.
+* Fix: the Vigilant page of the network admin showed a WordPress error, that the page does not exist or that you are not allowed to access it, until another screen finished putting the network settings together, for instance on the first visit after updating. It now says that the settings are being put together and asks you to reload.
+* Fix: in the Selective mode of REST API Security, the requests sent inside a batch, to /wp-json/batch/v1, skipped the protected list. Each request of a batch is now checked like a request on its own.
+* Fix: with two-factor authentication on and a session already open, sending the WordPress login form with no username and password opened a second session of 14 days, which did not end with the first one and skipped the limit of sessions. It now sends you on to where you were going, with the session you already have. When WordPress asks you to log in again, the code form now ends the previous session first, as the login screen does.
+* Fix: File Integrity walked a folder it had already reported, such as an updates folder with PHP left in it, with no limit, to know whether it had changed since its email. With hundreds of thousands of files there, every scan could run out of time before its email. It now leaves out the folders in Excluded Paths and walks at most 50,000 entries; of the PHP files it walks, it reads the contents of the first 1,000 and compares the rest by size and date. A change past those 50,000 entries sends no new email; the folder stays in the results, and its row says so.
+* Fix: clearing the scan results twice in a row still forgot what the updates folders held, so the warning about them came back one scan later.
+
 = 3.2.0 =
 REST API Security switches for AyudaWP plugins, on, and AAWP, off. A guide to move to HTTPS, and network settings that look disabled on subsites. Fixes protected REST routes reached in capitals, redirects behind HTTPS proxies, expired passwords over REST and two-factor logins seen as failed.
 
@@ -621,8 +635,8 @@ For older changelog entries, please check the [changelog.txt](https://plugins.sv
 
 == Upgrade Notice ==
 
-= 3.2.0 =
-REST API Security switches for AyudaWP plugins, on, and AAWP, off. A guide to move to HTTPS, and network settings that look disabled on subsites. Fixes protected REST routes reached in capitals, redirects behind HTTPS proxies, expired passwords over REST and two-factor logins seen as failed.
+= 3.2.1 =
+Fixes the hidden login with WordPress in its own folder, the network settings page while it is set up, batch REST requests in Selective mode and a second session from the login form. Pagination below long tables, and clearer text for DISALLOW_FILE_MODS.
 
 == Support ==
 

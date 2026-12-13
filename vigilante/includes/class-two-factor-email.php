@@ -168,7 +168,9 @@ class Vigilante_Two_Factor_Email {
 
         // The session this browser already has open, met again when the login
         // screen is loaded while logged in: it passed its second factor (B62).
+        // On wp-login.php it is sent on without a second session (B156).
         if ( $this->is_session_already_open( $user, $username, $password ) ) {
+            $this->note_session_already_open( $user, 'email' );
             return $user;
         }
 

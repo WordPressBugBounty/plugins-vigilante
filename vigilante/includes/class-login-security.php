@@ -316,12 +316,22 @@ class Vigilante_Login_Security {
             return false;
         }
 
-        $hidden = home_url( $this->custom_login_slug . '/' );
-        $bare   = untrailingslashit( $hidden );
+        /*
+         * Under home_url() and, with WordPress in a folder of its own, under
+         * site_url() too: filter_site_url() writes the slug into the login
+         * addresses built from site_url() (the form action, the second factor
+         * screens), and since 3.2.1 that address opens the screen as well, so a
+         * redirect to it would hand the slug out just the same.
+         */
+        foreach ( array_unique( array( home_url( $this->custom_login_slug . '/' ), site_url( $this->custom_login_slug . '/' ) ) ) as $hidden ) {
+            $bare = untrailingslashit( $hidden );
 
-        return 0 === strpos( $url, $hidden )
-            || $url === $bare
-            || 0 === strpos( $url, $bare . '?' );
+            if ( 0 === strpos( $url, $hidden ) || $url === $bare || 0 === strpos( $url, $bare . '?' ) ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -500,12 +510,7 @@ class Vigilante_Login_Security {
     public function wp_loaded_handler() {
         global $pagenow;
         
-        // Get the request path
-        $request = $this->get_request_path();
-        
-        
-        // Check if accessing our custom login URL
-        if ( $this->is_custom_login_request( $request ) ) {
+        if ( $this->request_is_custom_login() ) {
             
             // Set flag that we're coming from custom login
             if ( ! defined( 'VIGILANTE_CUSTOM_LOGIN' ) ) {
@@ -525,6 +530,27 @@ class Vigilante_Login_Security {
             require_once ABSPATH . 'wp-login.php';
             exit;
         }
+    }
+
+    /**
+     * Whether this request is for the hidden login screen
+     *
+     * The slug under home_url(), where the login link points, or under
+     * site_url(), where the form posts: filter_site_url() writes the slug into
+     * site_url( 'wp-login.php', 'login_post' ) and into the second factor
+     * screens (login_screen_url() of the trait), and with WordPress in a folder
+     * of its own (siteurl /wp, home /) that is /wp/slug/. Until 3.2.1 only the
+     * first counted, so on such a site the hidden screen opened and its form
+     * answered 404: nobody could send a password (B161, measured in process on
+     * 12 Dec 2026).
+     *
+     * @since 3.2.1
+     *
+     * @return bool
+     */
+    private function request_is_custom_login() {
+        return $this->is_custom_login_request( $this->get_request_path() )
+            || $this->is_custom_login_request( $this->get_request_path( site_url() ) );
     }
 
     /**
@@ -680,15 +706,7 @@ class Vigilante_Login_Security {
         // on this list until 3.0.9 and got a 302 to the hidden slug (first
         // blind review of B107); site_url( 'login' ) differs from home with
         // WordPress in its own folder.
-        $shortcuts = array( 'login', 'login.php', 'wp-login.php' );
-        $home_path = (string) wp_parse_url( home_url(), PHP_URL_PATH );
-        $site_path = (string) wp_parse_url( site_url( 'login' ), PHP_URL_PATH );
-        if ( '' !== $home_path && 0 === strpos( $site_path, $home_path ) ) {
-            $site_path = substr( $site_path, strlen( $home_path ) );
-        }
-        $shortcuts[] = strtolower( trim( $site_path, '/' ) );
-
-        if ( ! in_array( $request, $shortcuts, true ) ) {
+        if ( ! in_array( $request, $this->login_shortcuts(), true ) ) {
             return;
         }
 
@@ -707,32 +725,64 @@ class Vigilante_Login_Security {
     }
 
     /**
+     * The addresses that core sends to wp_login_url(), as get_request_path() reads them
+     *
+     * Every address wp_redirect_admin_locations() sends to wp_login_url()
+     * (wp-includes/canonical.php:1059-1068 in 7.1.3). /login.php was not on
+     * this list until 3.0.9 and got a 302 to the hidden slug (first blind
+     * review of B107); site_url( 'login' ) differs from home with WordPress in
+     * its own folder. Its base is taken off by whole segments, as
+     * get_request_path() does with the request: with home in /b and WordPress
+     * in /bb, /bb/login was read as b/login here and as bb/login there, and
+     * core sent it to the hidden slug (blind round B of 3.2.1).
+     *
+     * @since 3.2.1
+     *
+     * @return string[]
+     */
+    private function login_shortcuts() {
+        $shortcuts = array( 'login', 'login.php', 'wp-login.php' );
+        $home_path = untrailingslashit( (string) wp_parse_url( home_url(), PHP_URL_PATH ) );
+        $site_path = (string) wp_parse_url( site_url( 'login' ), PHP_URL_PATH );
+        if ( '' !== $home_path && 0 === strpos( $site_path, $home_path . '/' ) ) {
+            $site_path = substr( $site_path, strlen( $home_path ) );
+        }
+        $shortcuts[] = strtolower( trim( $site_path, '/' ) );
+
+        return $shortcuts;
+    }
+
+    /**
      * Get the request path without query string
      *
      * As the client sent it, percent-encoding included: is_custom_login_request()
      * is the one that decodes, because it is the one that compares.
      *
+     * The path of the base address is taken off only from the beginning, and
+     * only as whole segments. Until 3.2.1 it was a str_replace() anywhere in
+     * the path, so with home in /b the request /b/bb-login read as b-login and
+     * a slug bb-login never matched. A path outside the base is still
+     * compared whole, as before and as core routes it (WP::parse_request()):
+     * a proxy that strips the prefix must not lock anybody out.
+     *
+     * @param string $base_url Address the path is relative to. Default home_url().
      * @return string
      */
-    private function get_request_path() {
+    private function get_request_path( $base_url = '' ) {
         $request = Vigilante_IP_Utils::request_uri();
-        
+
         // Remove query string
         if ( false !== strpos( $request, '?' ) ) {
             $request = strstr( $request, '?', true );
         }
-        
-        // Get path relative to home URL
-        $home_path = wp_parse_url( home_url(), PHP_URL_PATH );
-        if ( ! empty( $home_path ) ) {
-            $request = str_replace( $home_path, '', $request );
+
+        $base_path = untrailingslashit( (string) wp_parse_url( '' !== $base_url ? $base_url : home_url(), PHP_URL_PATH ) );
+
+        if ( '' !== $base_path && ( $request === $base_path || 0 === strpos( $request, $base_path . '/' ) ) ) {
+            $request = substr( $request, strlen( $base_path ) );
         }
-        
-        // Clean up the path
-        $request = ltrim( $request, '/' );
-        $request = rtrim( $request, '/' );
-        
-        return $request;
+
+        return trim( $request, '/' );
     }
 
     /**

@@ -1079,7 +1079,19 @@ class Vigilante_Admin {
      * @since 3.1.0
      */
     public function add_network_menu() {
-        if ( ! Vigilante_Settings::network_config_active() || ! Vigilante_Settings::owns_shared_files() ) {
+        /*
+         * Registered also while the network configuration is not active yet
+         * (B153, 3.2.1). The core answers an unregistered page with "The
+         * requested page does not exist." in 7.2 (wp-admin/includes/menu.php:378-388)
+         * and with "Sorry, you are not allowed to access this page." up to 7.1,
+         * before the admin_init where the migration runs
+         * (Vigilante_Network_Config::maybe_run_from_admin(); admin.php:184
+         * in 7.2), so after an update or a restart the
+         * page of the network gave that message until another screen finished
+         * the migration. Now this page runs that pass too, and
+         * render_settings_page() says so if it is not finished.
+         */
+        if ( ! Vigilante_Settings::owns_shared_files() ) {
             return;
         }
 
@@ -1101,6 +1113,26 @@ class Vigilante_Admin {
             'vigilante',
             array( $this, 'render_settings_page' )
         );
+    }
+
+    /**
+     * The page of the network while its configuration is being put together
+     *
+     * Only between an update or a restart and the end of the migration: the
+     * page itself runs a pass of it on admin_init, and on most networks that
+     * pass finishes it before this point (B153).
+     *
+     * @since 3.2.1
+     */
+    private function render_network_config_pending() {
+        ?>
+        <div class="wrap">
+            <h1><?php esc_html_e( 'Vigilant', 'vigilante' ); ?></h1>
+            <div class="notice notice-info inline">
+                <p><?php esc_html_e( 'Vigilant is still reading the settings of the sites of this network to put together its network configuration. Reload this page in a few seconds.', 'vigilante' ); ?></p>
+            </div>
+        </div>
+        <?php
     }
 
     /**
@@ -2995,6 +3027,17 @@ class Vigilante_Admin {
      * Render settings page
      */
     public function render_settings_page() {
+        if ( is_network_admin() ) {
+            // The context may have been read before the migration pass of
+            // admin_init switched the network configuration on.
+            $this->context = null;
+
+            if ( ! Vigilante_Settings::network_config_active() ) {
+                $this->render_network_config_pending();
+                return;
+            }
+        }
+
         $this->setup_tabs();
         $first = 'network' === $this->screen_context() ? 'network-sites' : 'dashboard';
 
@@ -5340,7 +5383,52 @@ class Vigilante_Admin {
     }
 
     /**
+     * The pager of the audit log
+     *
+     * Above the table always; below it only with more than one page, and
+     * empty otherwise, so the script can fill it when the log grows (P1,
+     * 3.2.1). The script repaints both (updateLogPagination()).
+     *
+     * @since 3.2.1
+     *
+     * @param int    $total_logs Entries in the log.
+     * @param string $id         Id of the pager.
+     */
+    private function render_log_pager( $total_logs, $id ) {
+        $is_top = 'vigilante-log-pagination' === $id;
+        ?>
+        <span class="vigilante-pagination" id="<?php echo esc_attr( $id ); ?>" data-total="<?php echo esc_attr( $total_logs ); ?>" data-per-page="20" data-page="1">
+            <?php if ( $total_logs > 20 ) : ?>
+            <button type="button" class="vigilante-page-first" title="<?php esc_attr_e( 'First page', 'vigilante' ); ?>" disabled>&laquo;</button>
+            <button type="button" class="vigilante-page-prev" title="<?php esc_attr_e( 'Previous page', 'vigilante' ); ?>" disabled>&lsaquo;</button>
+            <?php endif; ?>
+            <?php if ( $is_top || $total_logs > 20 ) : ?>
+            <span class="vigilante-page-info">
+                <?php
+                $showing = min( 20, $total_logs );
+                printf(
+                    /* translators: 1: first item, 2: last item, 3: total items */
+                    esc_html__( '%1$d–%2$d of %3$d', 'vigilante' ),
+                    $total_logs > 0 ? 1 : 0,
+                    absint( $showing ),
+                    absint( $total_logs )
+                );
+                ?>
+            </span>
+            <?php endif; ?>
+            <?php if ( $total_logs > 20 ) : ?>
+            <button type="button" class="vigilante-page-next" title="<?php esc_attr_e( 'Next page', 'vigilante' ); ?>">&rsaquo;</button>
+            <button type="button" class="vigilante-page-last" title="<?php esc_attr_e( 'Last page', 'vigilante' ); ?>">&raquo;</button>
+            <?php endif; ?>
+        </span>
+        <?php
+    }
+
+    /**
      * The count of sites and the pager of a table of sites (R1)
+     *
+     * Painted above the table and below it; the one below only shows with
+     * more than one page (vigilante-sites-pager--pages, P1 in 3.2.1).
      *
      * @since 3.1.0
      *
@@ -5358,7 +5446,7 @@ class Vigilante_Admin {
             $base['vgs'] = rawurlencode( $page['search'] );
         }
         ?>
-        <span class="vigilante-sites-pager">
+        <span class="vigilante-sites-pager<?php echo $page['pages'] > 1 ? ' vigilante-sites-pager--pages' : ''; ?>">
             <span class="vigilante-sites-count">
                 <?php
                 printf(
@@ -5461,6 +5549,10 @@ class Vigilante_Admin {
                     $this->render_network_sites_table( $page );
                 }
                 ?>
+            </div>
+            <?php // The same pager below the table, shown only with more than one page (P1, 3.2.1). ?>
+            <div class="vigilante-sites-tablenav vigilante-sites-tablenav-bottom">
+                <?php $this->render_sites_pager( $page, $tab ); ?>
             </div>
         </div>
         <?php
@@ -10070,9 +10162,9 @@ class Vigilante_Admin {
                         <td>
                             <label>
                                 <input type="checkbox" name="wp_hardening[disallow_file_mods]" <?php disabled( $this->network_field_locked( 'wp_hardening[disallow_file_mods]' ) ); ?> value="1" <?php checked( ! empty( $options['disallow_file_mods'] ) ); ?>>
-                                <?php esc_html_e( 'Disable all file modifications including updates (DISALLOW_FILE_MODS)', 'vigilante' ); ?>
+                                <?php esc_html_e( 'Block installing, updating and deleting plugins, themes, translations and WordPress itself from the dashboard, and the file editors (DISALLOW_FILE_MODS)', 'vigilante' ); ?>
                             </label>
-                            <p class="description"><?php esc_html_e( '&#9888; Warning: This prevents automatic updates.', 'vigilante' ); ?></p>
+                            <p class="description"><?php esc_html_e( '&#9888; Warning: This also stops automatic updates. Neither of these two options stops a plugin from writing files, which depends on the file permissions of your server.', 'vigilante' ); ?></p>
                         </td>
                     </tr>
                     <tr id="field-force-ssl-admin">
@@ -10602,28 +10694,7 @@ class Vigilante_Admin {
                     <option value="HEAD">HEAD</option>
                 </select>
                 <button type="button" id="vigilante-log-refresh" class="button"><?php esc_html_e( 'Refresh', 'vigilante' ); ?></button>
-                <span class="vigilante-pagination" id="vigilante-log-pagination" data-total="<?php echo esc_attr( $total_logs ); ?>" data-per-page="20" data-page="1">
-                    <?php if ( $total_logs > 20 ) : ?>
-                    <button type="button" class="vigilante-page-first" title="<?php esc_attr_e( 'First page', 'vigilante' ); ?>" disabled>&laquo;</button>
-                    <button type="button" class="vigilante-page-prev" title="<?php esc_attr_e( 'Previous page', 'vigilante' ); ?>" disabled>&lsaquo;</button>
-                    <?php endif; ?>
-                    <span class="vigilante-page-info">
-                        <?php
-                        $showing = min( 20, $total_logs );
-                        printf(
-                            /* translators: 1: first item, 2: last item, 3: total items */
-                            esc_html__( '%1$d–%2$d of %3$d', 'vigilante' ),
-                            $total_logs > 0 ? 1 : 0,
-                            absint( $showing ),
-                            absint( $total_logs )
-                        );
-                        ?>
-                    </span>
-                    <?php if ( $total_logs > 20 ) : ?>
-                    <button type="button" class="vigilante-page-next" title="<?php esc_attr_e( 'Next page', 'vigilante' ); ?>">&rsaquo;</button>
-                    <button type="button" class="vigilante-page-last" title="<?php esc_attr_e( 'Last page', 'vigilante' ); ?>">&raquo;</button>
-                    <?php endif; ?>
-                </span>
+                <?php $this->render_log_pager( $total_logs, 'vigilante-log-pagination' ); ?>
             </div>
 
             <div class="vigilante-log-table-wrap">
@@ -10699,6 +10770,7 @@ class Vigilante_Admin {
                 </tbody>
             </table>
             </div>
+            <div class="vigilante-log-pagination-bottom"><?php $this->render_log_pager( $total_logs, 'vigilante-log-pagination-bottom' ); ?></div>
 
             <!-- Log Details Modal -->
             <div id="vigilante-log-details-modal" class="vigilante-modal" style="display: none;">
@@ -11281,6 +11353,13 @@ class Vigilante_Admin {
         // it stays ignored whoever looks (3.1.1).
         $vg_ignored_now     = array_map( 'strval', (array) Vigilante_File_Integrity::stored_get( 'vigilante_ignored_files', array() ) );
         $vg_unchecked_texts = Vigilante_File_Integrity::unchecked_texts();
+        // Reported folders too large to be checked whole for the email (B168, 3.2.1).
+        $vg_folders_cut = Vigilante_File_Integrity::folders_cut();
+        $vg_cut_note    = sprintf(
+            /* translators: %s: number of files and folders */
+            __( 'Too large to check whole: Vigilant compares its first %s files and folders, so a change beyond them sends no new email.', 'vigilante' ),
+            number_format_i18n( Vigilante_File_Integrity::FOLDER_STATE_ENTRIES )
+        );
         // A scan that started and was stopped before saving (since 3.0.8).
         $vg_unfinished = Vigilante_File_Integrity::unfinished_scan();
 
@@ -11837,7 +11916,7 @@ class Vigilante_Admin {
                                     ?>
                                     <tr>
                                         <th scope="row" class="check-column"><?php if ( ! $vg_unchecked ) : ?><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="<?php echo esc_attr( $file_path ); ?>"><?php endif; ?></th>
-                                        <td><code style="color: #d63638;"><?php echo esc_html( $file_path ); ?></code><?php if ( $vg_unchecked ) : ?><br><span class="description"><?php echo esc_html( $vg_unchecked_texts['note'] ); ?></span><?php endif; ?></td>
+                                        <td><code style="color: #d63638;"><?php echo esc_html( $file_path ); ?></code><?php if ( in_array( (string) $file_path, $vg_folders_cut, true ) ) : ?><br><span class="description"><?php echo esc_html( $vg_cut_note ); ?></span><?php endif; ?><?php if ( $vg_unchecked ) : ?><br><span class="description"><?php echo esc_html( $vg_unchecked_texts['note'] ); ?></span><?php endif; ?></td>
                                         <td><?php echo esc_html( $file_reason ); ?></td>
                                         <td><?php echo esc_html( $file_type ); ?></td>
                                         <td><?php if ( $vg_unchecked ) : ?><?php echo esc_html( $vg_unchecked_texts['label'] ); ?><?php else : ?><button type="button" class="button button-small vigilante-ignore-file" data-file="<?php echo esc_attr( $file_path ); ?>"><?php esc_html_e( 'Ignore', 'vigilante' ); ?></button><?php endif; ?></td>
@@ -11887,7 +11966,7 @@ class Vigilante_Admin {
                                     ?>
                                     <tr>
                                         <th scope="row" class="check-column"><?php if ( ! $vg_unchecked ) : ?><input type="checkbox" class="vigilante-fi-cb" autocomplete="off" value="<?php echo esc_attr( $file_path ); ?>"><?php endif; ?></th>
-                                        <td><code style="color: #b32d2e;"><?php echo esc_html( $file_path ); ?></code><?php if ( $vg_unchecked ) : ?><br><span class="description"><?php echo esc_html( $vg_unchecked_texts['note'] ); ?></span><?php endif; ?></td>
+                                        <td><code style="color: #b32d2e;"><?php echo esc_html( $file_path ); ?></code><?php if ( in_array( (string) $file_path, $vg_folders_cut, true ) ) : ?><br><span class="description"><?php echo esc_html( $vg_cut_note ); ?></span><?php endif; ?><?php if ( $vg_unchecked ) : ?><br><span class="description"><?php echo esc_html( $vg_unchecked_texts['note'] ); ?></span><?php endif; ?></td>
                                         <td><?php echo esc_html( $file_reason ); ?></td>
                                         <td><?php echo esc_html( $file_type ); ?></td>
                                         <td><?php if ( $vg_unchecked ) : ?><?php echo esc_html( $vg_unchecked_texts['label'] ); ?><?php else : ?><button type="button" class="button button-small vigilante-ignore-file" data-file="<?php echo esc_attr( $file_path ); ?>"><?php esc_html_e( 'Ignore', 'vigilante' ); ?></button><?php endif; ?></td>
@@ -13935,6 +14014,7 @@ class Vigilante_Admin {
 
         Vigilante_File_Integrity::stored_delete( 'vigilante_last_integrity_results' );
         Vigilante_File_Integrity::stored_delete( 'vigilante_last_integrity_scan' );
+        Vigilante_File_Integrity::stored_delete( Vigilante_File_Integrity::FOLDERS_CUT_OPTION );
 
         // Starting over also means being told again: the next scan emails
         // whatever it finds, as if nothing had been reported before.

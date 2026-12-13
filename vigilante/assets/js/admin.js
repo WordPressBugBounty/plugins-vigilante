@@ -141,10 +141,19 @@
             $(document).on('input', '#vigilante-log-search', this.handleLogSearch.bind(this));
 
             // Activity log pagination
-            $(document).on('click', '#vigilante-log-pagination .vigilante-page-first', function() { Vigilante_Admin.goToLogPage('first'); });
-            $(document).on('click', '#vigilante-log-pagination .vigilante-page-prev', function() { Vigilante_Admin.goToLogPage('prev'); });
-            $(document).on('click', '#vigilante-log-pagination .vigilante-page-next', function() { Vigilante_Admin.goToLogPage('next'); });
-            $(document).on('click', '#vigilante-log-pagination .vigilante-page-last', function() { Vigilante_Admin.goToLogPage('last'); });
+            // The pager below a table (P1, 3.2.1) moves the page too, and then
+            // brings the top of the table back into view. Hooked before the
+            // pagers, which repaint the button that was clicked.
+            $(document).on('click', '#vigilante-log-pagination-bottom button', function() { Vigilante_Admin.scrollToIfAbove($('#vigilante-log-pagination')); });
+            $(document).on('click', '.vigilante-fi-pagination-bottom button', function() {
+                var $section = $(this).closest('.vigilante-paginated-section');
+                Vigilante_Admin.scrollToIfAbove($section.find('.vigilante-fi-pagination-wrap').not('.vigilante-fi-pagination-bottom').first());
+            });
+
+            $(document).on('click', '#vigilante-log-pagination .vigilante-page-first, #vigilante-log-pagination-bottom .vigilante-page-first', function() { Vigilante_Admin.goToLogPage('first'); });
+            $(document).on('click', '#vigilante-log-pagination .vigilante-page-prev, #vigilante-log-pagination-bottom .vigilante-page-prev', function() { Vigilante_Admin.goToLogPage('prev'); });
+            $(document).on('click', '#vigilante-log-pagination .vigilante-page-next, #vigilante-log-pagination-bottom .vigilante-page-next', function() { Vigilante_Admin.goToLogPage('next'); });
+            $(document).on('click', '#vigilante-log-pagination .vigilante-page-last, #vigilante-log-pagination-bottom .vigilante-page-last', function() { Vigilante_Admin.goToLogPage('last'); });
 
             // File integrity client-side pagination
             $(document).on('click', '.vigilante-fi-pagination .vigilante-page-first', function() { Vigilante_Admin.goToFilePage($(this).closest('.vigilante-paginated-section'), 'first'); });
@@ -1696,10 +1705,45 @@
                 }
 
                 // Build pagination controls (always show count, buttons only when needed)
-                var $wrap = $container.find('.vigilante-fi-pagination-wrap');
-                var paginationHtml = Vigilante_Admin.buildFilePaginationHtml(1, perPage, total);
-                $wrap.html(paginationHtml);
+                Vigilante_Admin.paintFilePagination($container, 1, perPage, total);
             });
+        },
+
+        /**
+         * Paint the pagers of a paginated section
+         *
+         * Above the table always; below it only when there is another page
+         * to go to (P1, 3.2.1).
+         */
+        paintFilePagination: function($container, page, perPage, total) {
+            var html = total > 0 ? this.buildFilePaginationHtml(page, perPage, total) : '';
+            // The one below goes after the box that holds the table inside the
+            // section, if there is one. Made here and not when the table is
+            // first paginated, because a list can start empty and grow.
+            if (!$container.find('.vigilante-fi-pagination-bottom').length) {
+                var $table = $container.find('table.vigilante-fi-paginated').first();
+                if ($table.length) {
+                    var $after = $table.parentsUntil($container).last();
+                    ($after.length ? $after : $table).after('<div class="vigilante-fi-pagination-wrap vigilante-fi-pagination-bottom"></div>');
+                }
+            }
+            $container.find('.vigilante-fi-pagination-wrap').not('.vigilante-fi-pagination-bottom').html(html);
+            $container.find('.vigilante-fi-pagination-bottom').html(total > perPage ? html : '');
+        },
+
+        /**
+         * Scroll to an element when it is above the screen (P1, 3.2.1)
+         */
+        scrollToIfAbove: function($el) {
+            var el = $el && $el.length ? $el[0] : null;
+            if (!el || !el.getBoundingClientRect) {
+                return;
+            }
+            var top = el.getBoundingClientRect().top;
+            if (top < 0) {
+                // Leave room for the admin bar.
+                window.scrollTo(0, Math.max(0, window.pageYOffset + top - 50));
+            }
         },
 
         /**
@@ -1759,8 +1803,7 @@
             });
 
             // Update controls
-            var $wrap = $container.find('.vigilante-fi-pagination-wrap');
-            $wrap.html(this.buildFilePaginationHtml(page, perPage, total));
+            this.paintFilePagination($container, page, perPage, total);
 
             // Sync the "select all" header with what is now visible.
             // Selections in other pages remain checked and will be included
@@ -1792,8 +1835,7 @@
                 // Show all rows, display count only
                 $rows.show();
                 $container.data('fi-page', 1);
-                var $wrap = $container.find('.vigilante-fi-pagination-wrap');
-                $wrap.html(this.buildFilePaginationHtml(1, perPage, total));
+                this.paintFilePagination($container, 1, perPage, total);
                 return;
             }
 
@@ -1812,8 +1854,7 @@
                 $(this).toggle(index >= start && index < end);
             });
 
-            var $wrap = $container.find('.vigilante-fi-pagination-wrap');
-            $wrap.html(this.buildFilePaginationHtml(page, perPage, total));
+            this.paintFilePagination($container, page, perPage, total);
         },
 
         /**
@@ -2112,6 +2153,10 @@
             $(document).on('click', '.vigilante-sites-block .vigilante-sites-page-link', function(e) {
                 e.preventDefault();
                 var $block = $(this).closest('.vigilante-sites-block');
+                // From the pager below the table (P1, 3.2.1), back to its top.
+                if ($(this).closest('.vigilante-sites-tablenav-bottom').length) {
+                    self.scrollToIfAbove($block);
+                }
                 self.loadSitesTable($block, parseInt($(this).data('vgp'), 10) || 1, $block.find('.vigilante-sites-search input[type="search"]').val().trim());
             });
         },
@@ -2262,6 +2307,9 @@
             }
 
             $pagination.html(html);
+
+            // Below the table only when there is another page (P1, 3.2.1).
+            $('#vigilante-log-pagination-bottom').attr('data-total', total).attr('data-page', this.logPage).html(needsNav ? html : '');
         },
 
         /**

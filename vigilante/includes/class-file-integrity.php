@@ -102,6 +102,26 @@ class Vigilante_File_Integrity {
     private $scan_start_time = 0;
 
     /**
+     * Entries walked in a reported folder for the key of its email
+     *
+     * FOLDER_STATE_ENTRIES; a property so that the harness can lower it.
+     *
+     * @since 3.2.1
+     *
+     * @var int
+     */
+    private $folder_state_entries = self::FOLDER_STATE_ENTRIES;
+
+    /**
+     * Reported folders that the email check of this request walked in part
+     *
+     * @since 3.2.1
+     *
+     * @var string[]
+     */
+    private $folders_cut = array();
+
+    /**
      * Seconds a scan runs for at most
      *
      * A scan is one request, and it starts from the beginning every time. On
@@ -152,6 +172,25 @@ class Vigilante_File_Integrity {
      * @since 3.1.1
      */
     const LEFTOVER_ROWS = 100;
+
+    /**
+     * PHP files of a reported folder read by content for the key of its email
+     *
+     * The rest go by size, date and change time (folder_php_state()).
+     *
+     * @since 3.2.1
+     */
+    const FOLDER_STATE_HASHED = 1000;
+
+    /**
+     * Most entries walked in a reported folder for the key of its email
+     *
+     * Files and folders, PHP or not. A count and not seconds, so the same
+     * folder listed in the same order gives the same key (folder_php_state()).
+     *
+     * @since 3.2.1
+     */
+    const FOLDER_STATE_ENTRIES = 50000;
 
     /**
      * Seconds for the fingerprints of all the ignored files of a scan
@@ -222,6 +261,19 @@ class Vigilante_File_Integrity {
      * @since 3.2.0
      */
     const LEFTOVERS_KEPT_OPTION = 'vigilante_update_leftovers_kept';
+
+    /**
+     * The reported folders that the last email check walked only in part
+     *
+     * Past FOLDER_STATE_ENTRIES entries a change in a folder already reported
+     * sends no new email, and the row of the folder says so (B168, 3.2.1,
+     * from blind round C). Written each time the email keys are worked out,
+     * dropped when the scan email is off and when the results are cleared:
+     * with no email there is nothing to miss.
+     *
+     * @since 3.2.1
+     */
+    const FOLDERS_CUT_OPTION = 'vigilante_integrity_folders_cut';
 
     /**
      * Seconds left in the request below which the closed-plugins check is
@@ -4830,7 +4882,18 @@ class Vigilante_File_Integrity {
      * @param mixed $results The results about to be cleared, as stored.
      */
     public static function keep_leftovers_memory( $results ) {
-        $memory = is_array( $results ) && isset( $results['update_leftovers'] ) && is_array( $results['update_leftovers'] ) ? $results['update_leftovers'] : array();
+        // Results already cleared have no memory of their own, and what the
+        // previous clear kept stays: a second clear in a row used to drop it,
+        // and the next warning came one scan later (blind round A of 3.2.0).
+        // Results saved by a scan that did not look at the update folders
+        // (plugins left out of the scan) still drop it, as in 3.2.0: what it
+        // kept would be old by the time a scan looks again (blind round C of
+        // 3.2.1).
+        if ( ! is_array( $results ) ) {
+            return;
+        }
+
+        $memory = isset( $results['update_leftovers'] ) && is_array( $results['update_leftovers'] ) ? $results['update_leftovers'] : array();
 
         if ( $memory ) {
             self::stored_update( self::LEFTOVERS_KEPT_OPTION, $memory, false );
@@ -9937,8 +10000,10 @@ class Vigilante_File_Integrity {
         if ( 'disabled' === $notify_level ) {
             // Nothing is sent, and nothing stays on record as reported:
             // whoever switches the email back on is told about everything
-            // that is pending then.
+            // that is pending then. Nor does any row say that an email will
+            // be missed (B168, 3.2.1).
             delete_option( self::NOTIFIED_OPTION );
+            self::stored_delete( self::FOLDERS_CUT_OPTION );
             return;
         }
 
@@ -9977,6 +10042,14 @@ class Vigilante_File_Integrity {
      */
     private function send_new_findings( $results, $notify_level, $closed_plugins, $found = null ) {
         $keys = $this->notification_keys( $found ?? $results, $closed_plugins, 'all' === $notify_level );
+
+        // Before anything returns: what the tab says about a folder walked in
+        // part follows the last check, sent or not (B168, 3.2.1).
+        if ( $this->folders_cut ) {
+            self::stored_update( self::FOLDERS_CUT_OPTION, $this->folders_cut, false );
+        } else {
+            self::stored_delete( self::FOLDERS_CUT_OPTION );
+        }
         $told = get_option( self::NOTIFIED_OPTION, array() );
         $told = is_array( $told ) ? $told : array();
 
@@ -10014,6 +10087,8 @@ class Vigilante_File_Integrity {
      * @return array
      */
     private function notification_keys( $results, $closed_plugins, $with_modified ) {
+        $this->folders_cut = array();
+
         $keys = array(
             'config'     => array(),
             'closed'     => array(),
@@ -10073,7 +10148,11 @@ class Vigilante_File_Integrity {
                 if ( '' !== $path && is_file( $path ) ) {
                     $state = self::content_state( $path );
                 } elseif ( '' !== $path && is_dir( $path ) ) {
-                    $state = $this->folder_php_state( $path );
+                    $state = $this->folder_php_state( $path, self::FOLDER_STATE_HASHED, $this->folder_state_entries );
+
+                    if ( 0 === strpos( $state, 'cut:' ) ) {
+                        $this->folders_cut[] = $file;
+                    }
                 }
 
                 if ( is_array( $item ) && ! empty( $item['ignored_unchecked'] ) ) {
@@ -10087,6 +10166,21 @@ class Vigilante_File_Integrity {
         // In order of importance: only the first 5,000 are remembered, and
         // what is not remembered is reported again.
         return array_values( array_unique( array_merge( $keys['config'], $keys['closed'], $keys['suspicious'], $keys['modified'], $keys['extra'] ) ) );
+    }
+
+    /**
+     * The reported folders that the last email check walked only in part
+     *
+     * As they are listed in the results, for the File Integrity tab (B168).
+     *
+     * @since 3.2.1
+     *
+     * @return string[]
+     */
+    public static function folders_cut() {
+        $cut = self::stored_get( self::FOLDERS_CUT_OPTION, array() );
+
+        return is_array( $cut ) ? array_map( 'strval', $cut ) : array();
     }
 
     /**
@@ -10116,26 +10210,60 @@ class Vigilante_File_Integrity {
      * not PHP do not count, nor those under Excluded Paths. An ignored folder
      * does not get here while it is the same (is_ignored_version()).
      *
+     * Bounded since 3.2.1 (B157, blind round of 3.2.0): with no limit, a
+     * folder with hundreds of thousands of PHP files ran out of time before the
+     * email, on every scan. The first FOLDER_STATE_HASHED PHP files go by
+     * content and the rest by size, date and change time, at most
+     * FOLDER_STATE_ENTRIES entries are walked, and excluded folders are not
+     * entered. The limits count entries and not seconds, so the same folder
+     * listed in the same order gives the same key: a time limit would cut it
+     * at a different file on each scan and send the same email every time.
+     * What lies beyond the last entry walked changes no key, and the key says
+     * it was cut. Which entries come before the cut is the order the server
+     * lists them in, so a file system that reorders a folder when something
+     * is added or removed can change a cut key with nothing changed inside,
+     * and send one more email (blind round D of 3.2.1).
+     *
      * @since 3.2.0
      *
-     * @param string $path Absolute path of a folder.
-     * @return string MD5 of the list of PHP files and their contents; 'unreadable'
-     *                when the folder cannot be walked.
+     * @param string $path        Absolute path of a folder.
+     * @param int    $hashed_max  PHP files read by content. The harness lowers it.
+     * @param int    $entries_max Entries walked. The harness lowers it.
+     * @return string MD5 of the list of PHP files and their contents, with
+     *                'cut:' in front when the walk stopped at the limit;
+     *                'unreadable' when the folder cannot be walked.
      */
-    private function folder_php_state( $path ) {
-        $root  = trailingslashit( self::slashes( $path ) );
-        $php   = self::php_extensions();
-        $lines = array();
+    private function folder_php_state( $path, $hashed_max = self::FOLDER_STATE_HASHED, $entries_max = self::FOLDER_STATE_ENTRIES ) {
+        $root   = trailingslashit( self::slashes( $path ) );
+        $php    = self::php_extensions();
+        $lines  = array();
+        $walked = 0;
+        $hashed = 0;
+        $cut    = false;
+        // With '/.' after it, as the scan asks (scan_folders()): a bare name
+        // such as "cache" only matches a whole segment with something after
+        // it, so the folder itself was walked and its entries spent the limit
+        // (blind round C of 3.2.1).
+        $skip   = function ( $dir ) {
+            return $this->is_path_excluded( $dir . '/.' );
+        };
 
         try {
-            foreach ( self::walk_folder( $path ) as $entry ) {
+            foreach ( self::walk_folder( $path, $skip ) as $entry ) {
+                if ( ++$walked > $entries_max ) {
+                    $cut = true;
+                    break;
+                }
+
                 $name = $entry->getPathname();
 
                 if ( ! $entry->isFile() || ! in_array( strtolower( pathinfo( $name, PATHINFO_EXTENSION ) ), $php, true ) || $this->is_path_excluded( $name ) ) {
                     continue;
                 }
 
-                $lines[] = substr( self::slashes( $name ), strlen( $root ) ) . ' ' . self::content_state( $name );
+                $state   = $hashed < $hashed_max ? self::content_state( $name ) : (int) filesize( $name ) . ':' . filemtime( $name ) . ':' . filectime( $name );
+                $lines[] = substr( self::slashes( $name ), strlen( $root ) ) . ' ' . $state;
+                ++$hashed;
             }
         } catch ( Exception $e ) {
             unset( $e );
@@ -10144,7 +10272,7 @@ class Vigilante_File_Integrity {
 
         sort( $lines, SORT_STRING );
 
-        return md5( implode( "\n", $lines ) );
+        return ( $cut ? 'cut:' : '' ) . md5( implode( "\n", $lines ) );
     }
 
     /**

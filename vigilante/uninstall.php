@@ -83,7 +83,7 @@ function vigilante_uninstall() {
 
         // What the main site keeps for the network once it works as one
         // (3.1.0, #78 and PLAN 4.3).
-        foreach ( array( 'vigilante_last_integrity_results', 'vigilante_last_integrity_scan', 'vigilante_update_leftovers_kept', 'vigilante_ignored_files', 'vigilante_ignored_hashes', 'vigilante_plugin_status_state', 'vigilante_plugin_status_last_check', 'vigilante_ignored_closed_plugins', 'vigilante_network_tasks', 'vigilante_self_integrity_state', 'vigilante_under_attack_mode' ) as $vig_network_name ) {
+        foreach ( array( 'vigilante_last_integrity_results', 'vigilante_last_integrity_scan', 'vigilante_update_leftovers_kept', 'vigilante_integrity_folders_cut', 'vigilante_ignored_files', 'vigilante_ignored_hashes', 'vigilante_plugin_status_state', 'vigilante_plugin_status_last_check', 'vigilante_ignored_closed_plugins', 'vigilante_network_tasks', 'vigilante_self_integrity_state', 'vigilante_under_attack_mode' ) as $vig_network_name ) {
             delete_network_option( $vig_main_network, $vig_network_name );
         }
 
@@ -197,6 +197,7 @@ function vigilante_uninstall_site() {
         'vigilante_last_integrity_scan',
         'vigilante_last_integrity_results',
         'vigilante_update_leftovers_kept',
+        'vigilante_integrity_folders_cut',
         'vigilante_integrity_scan_running',
         'vigilante_integrity_scan_unfinished',
         'vigilante_integrity_notified',
