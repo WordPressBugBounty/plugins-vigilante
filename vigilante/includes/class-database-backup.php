@@ -316,31 +316,68 @@ class Vigilante_Database_Backup {
         $sql .= "DROP TABLE IF EXISTS `{$table_name}`;\n";
         $sql .= $create[1] . ";\n\n";
 
-        // Get row count first
-        $row_count = (int) $this->wpdb->get_var(
-            $this->wpdb->prepare( 'SELECT COUNT(*) FROM %i', $table_name )
+        // Column names for the INSERT statements
+        $columns = $this->wpdb->get_results(
+            $this->wpdb->prepare( 'SHOW COLUMNS FROM %i', $table_name ),
+            ARRAY_A
+        );
+        if ( '' !== $this->wpdb->last_error || empty( $columns ) ) {
+            return $this->rows_error( $table_name );
+        }
+        $col_names = array_map(
+            function ( $col ) {
+                return '`' . $col['Field'] . '`';
+            },
+            $columns
         );
 
-        if ( $row_count > 0 ) {
-            // Export in batches to avoid memory issues
-            $batch_size = 500;
-            $offset     = 0;
+        // Rows are read by primary key when it is one integer column: each
+        // batch starts after the last key read, so a row that another request
+        // deletes or adds while the dump runs cannot shift a later batch and
+        // make the dump skip a row, which LIMIT/OFFSET did.
+        $key_name     = '';
+        $key_position = 0;
+        $key_unsigned = false;
+        $primary      = $this->wpdb->get_col(
+            $this->wpdb->prepare( 'SHOW KEYS FROM %i WHERE Key_name = %s', $table_name, 'PRIMARY' ),
+            4
+        );
+        // A server or database drop-in that cannot answer SHOW KEYS (a SQLite
+        // or HyperDB layer, say) only loses the key order: the table is then
+        // read by LIMIT/OFFSET, inside the snapshot when the server gives one,
+        // as it was before, instead of leaving the site without a backup.
+        if ( '' !== $this->wpdb->last_error || ! is_array( $primary ) ) {
+            $primary = array();
+        }
+        if ( 1 === count( $primary ) ) {
+            foreach ( $columns as $position => $col ) {
+                if ( $col['Field'] === $primary[0] && preg_match( '/^(?:tiny|small|medium|big)?int\b/i', (string) $col['Type'] ) ) {
+                    $key_name     = $col['Field'];
+                    $key_position = $position;
+                    $key_unsigned = false !== stripos( (string) $col['Type'], 'unsigned' );
+                }
+            }
+        }
 
-            // Get column names for INSERT statement
-            $columns = $this->wpdb->get_results(
-                $this->wpdb->prepare( 'SHOW COLUMNS FROM %i', $table_name ),
-                ARRAY_A
-            );
-            $col_names = array_map(
-                function ( $col ) {
-                    return '`' . $col['Field'] . '`';
-                },
-                $columns
-            );
+        // Tables without such a key (a composite key like term_relationships,
+        // a text key or none) are still read by LIMIT/OFFSET, which only holds
+        // if no batch sees a change made after the first one. So every table
+        // is read inside its own consistent snapshot, which is what mysqldump
+        // --single-transaction does. It covers InnoDB; MyISAM has no snapshot,
+        // and there the key order above is what keeps the batches right. One
+        // snapshot per table, not one for the whole dump: the transaction holds
+        // a metadata lock on the table it reads, so an ALTER, OPTIMIZE or DROP
+        // of that table waits until it is read, and so do the queries queued
+        // behind it. Per table, that lasts as long as one table takes.
+        $snapshot = $this->begin_snapshot();
 
-            $sql .= 'LOCK TABLES `' . $table_name . "` WRITE;\n";
+        $batch_size = 500;
+        $offset     = 0;
+        $last_key   = null;
+        $locked     = false;
 
-            while ( $offset < $row_count ) {
+        while ( true ) {
+            if ( '' === $key_name ) {
                 $rows = $this->wpdb->get_results(
                     $this->wpdb->prepare(
                         'SELECT * FROM %i LIMIT %d OFFSET %d',
@@ -350,30 +387,111 @@ class Vigilante_Database_Backup {
                     ),
                     ARRAY_N
                 );
-
-                if ( ! empty( $rows ) ) {
-                    $sql .= 'INSERT INTO `' . $table_name . '` (' . implode( ', ', $col_names ) . ") VALUES\n";
-
-                    $values = array();
-                    foreach ( $rows as $row ) {
-                        $escaped = array_map(
-                            function ( $value ) {
-                                if ( null === $value ) {
-                                    return 'NULL';
-                                }
-                                return "'" . esc_sql( $value ) . "'";
-                            },
-                            $row
-                        );
-                        $values[] = '(' . implode( ', ', $escaped ) . ')';
-                    }
-
-                    $sql .= implode( ",\n", $values ) . ";\n";
-                }
-
-                $offset += $batch_size;
+            } elseif ( null === $last_key ) {
+                $rows = $this->wpdb->get_results(
+                    $this->wpdb->prepare(
+                        'SELECT * FROM %i ORDER BY %i LIMIT %d',
+                        $table_name,
+                        $key_name,
+                        $batch_size
+                    ),
+                    ARRAY_N
+                );
+            } elseif ( $key_unsigned ) {
+                // The last key travels as the string the server sent and is
+                // cast back by MySQL: a BIGINT UNSIGNED above PHP_INT_MAX does
+                // not fit in a PHP integer, and %d would cap it and read rows
+                // already written.
+                $rows = $this->wpdb->get_results(
+                    $this->wpdb->prepare(
+                        'SELECT * FROM %i WHERE %i > CAST(%s AS UNSIGNED) ORDER BY %i LIMIT %d',
+                        $table_name,
+                        $key_name,
+                        $last_key,
+                        $key_name,
+                        $batch_size
+                    ),
+                    ARRAY_N
+                );
+            } else {
+                $rows = $this->wpdb->get_results(
+                    $this->wpdb->prepare(
+                        'SELECT * FROM %i WHERE %i > CAST(%s AS SIGNED) ORDER BY %i LIMIT %d',
+                        $table_name,
+                        $key_name,
+                        $last_key,
+                        $key_name,
+                        $batch_size
+                    ),
+                    ARRAY_N
+                );
             }
 
+            // A failed query returns an empty array, not null
+            // (wpdb::get_results() after flush()): without this check a batch
+            // that fails would end the table early and the dump would look
+            // complete.
+            if ( '' !== $this->wpdb->last_error ) {
+                $this->end_snapshot( $snapshot );
+                return $this->rows_error( $table_name );
+            }
+            if ( empty( $rows ) ) {
+                break;
+            }
+
+            if ( ! $locked ) {
+                $sql   .= 'LOCK TABLES `' . $table_name . "` WRITE;\n";
+                $locked = true;
+            }
+
+            $sql .= 'INSERT INTO `' . $table_name . '` (' . implode( ', ', $col_names ) . ") VALUES\n";
+
+            $values = array();
+            foreach ( $rows as $row ) {
+                $escaped = array_map(
+                    function ( $value ) {
+                        if ( null === $value ) {
+                            return 'NULL';
+                        }
+                        // esc_sql() turns every "%" into the placeholder hash
+                        // meant for prepare() (wpdb::add_placeholder_escape());
+                        // the dump has to carry the real character, or every
+                        // URL, percentage and serialized value with a "%"
+                        // comes back broken on restore.
+                        return "'" . $this->wpdb->remove_placeholder_escape( esc_sql( $value ) ) . "'";
+                    },
+                    $row
+                );
+                $values[] = '(' . implode( ', ', $escaped ) . ')';
+            }
+
+            $sql .= implode( ",\n", $values ) . ";\n";
+
+            if ( count( $rows ) < $batch_size ) {
+                break;
+            }
+
+            if ( '' === $key_name ) {
+                $offset += $batch_size;
+                continue;
+            }
+
+            // The next batch starts after the last key read, kept as the
+            // digits the server sent. A key that is not an integer, or that
+            // does not change (the same batch returned again), would read
+            // the table wrongly or for ever, so it stops the dump instead.
+            $end  = end( $rows );
+            $next = (string) $end[ $key_position ];
+            if ( ! preg_match( '/^-?\d+$/', $next ) || $next === $last_key ) {
+                $this->end_snapshot( $snapshot );
+                return $this->rows_error( $table_name );
+            }
+            $last_key = $next;
+        }
+
+        $this->end_snapshot( $snapshot );
+
+        if ( $locked ) {
             $sql .= "UNLOCK TABLES;\n";
         }
         // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
@@ -381,6 +499,61 @@ class Vigilante_Database_Backup {
         $sql .= "\n";
 
         return $sql;
+    }
+
+    /**
+     * Start a consistent snapshot for the rows of one table.
+     *
+     * The isolation level is set for this transaction only, because on a
+     * server set to READ COMMITTED each batch would otherwise see the table
+     * as it is at that moment. SET TRANSACTION fails while another
+     * transaction is open on this connection, and then nothing is started:
+     * START TRANSACTION would commit someone else's work.
+     *
+     * @return bool Whether the snapshot was started.
+     */
+    private function begin_snapshot() {
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Isolation level of the next transaction only, the dump's.
+        $this->wpdb->query( 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ' );
+        if ( '' !== $this->wpdb->last_error ) {
+            return false;
+        }
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Read-only snapshot for the dump of one table.
+        $this->wpdb->query( 'START TRANSACTION WITH CONSISTENT SNAPSHOT' );
+        return '' === $this->wpdb->last_error;
+    }
+
+    /**
+     * End the snapshot started by begin_snapshot().
+     *
+     * COMMIT and not ROLLBACK: the dump writes nothing, and anything another
+     * hook writes on this connection while it runs is kept, as it would be
+     * without the transaction.
+     *
+     * @param bool $started Whether begin_snapshot() started one.
+     */
+    private function end_snapshot( $started ) {
+        if ( $started ) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Ends the dump's snapshot.
+            $this->wpdb->query( 'COMMIT' );
+        }
+    }
+
+    /**
+     * Error for a table whose rows could not be read.
+     *
+     * @param string $table_name Full table name.
+     * @return WP_Error
+     */
+    private function rows_error( $table_name ) {
+        return new WP_Error(
+            'table_rows_error',
+            sprintf(
+                /* translators: %s: Table name */
+                __( 'Cannot read the rows of table: %s', 'vigilante' ),
+                $table_name
+            )
+        );
     }
 
     /**

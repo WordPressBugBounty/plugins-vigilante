@@ -4,7 +4,7 @@ Tags: security, firewall, 2fa, malware, scanner
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.2.1
+Stable tag: 3.2.2
 License: GPL v2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -594,6 +594,12 @@ Tokens, hashes and wallet addresses almost always pass: the rule only blocks a `
 
 == Changelog ==
 
+= 3.2.2 =
+Fixes the database backup: every % in a value came out as a long code, which broke URLs, percentages and some settings on restore, and a row deleted while it ran could be left out. A table that cannot be read now stops the backup with an error.
+
+* Fix: the database backup wrote every % in a value as a code of 66 characters, the placeholder WordPress adds for its own queries. Restoring that backup broke every URL with %XX in it, every text with a percentage and every saved setting that contained a %, which then failed to load.
+* Fix: the database backup could leave out a row when another request deleted one while it ran, such as an expiring transient, and a batch of rows that could not be read was taken for the end of the table. Tables with a numeric primary key are now read in key order, each table is read inside a read-only snapshot of the database, and a table that cannot be read stops the backup with an error instead of saving it incomplete. While a table is being read, a change to its structure, such as an ALTER or OPTIMIZE of that table, waits until it is done, as with mysqldump.
+
 = 3.2.1 =
 Fixes the hidden login with WordPress in its own folder, the network settings page while it is set up, batch REST requests in Selective mode and a second session from the login form. Pagination below long tables, and clearer text for DISALLOW_FILE_MODS.
 
@@ -635,8 +641,8 @@ For older changelog entries, please check the [changelog.txt](https://plugins.sv
 
 == Upgrade Notice ==
 
-= 3.2.1 =
-Fixes the hidden login with WordPress in its own folder, the network settings page while it is set up, batch REST requests in Selective mode and a second session from the login form. Pagination below long tables, and clearer text for DISALLOW_FILE_MODS.
+= 3.2.2 =
+Fixes the database backup: every % in a value came out as a long code, which broke URLs, percentages and some settings on restore, and a row deleted while it ran could be left out. A table that cannot be read now stops the backup with an error.
 
 == Support ==
 
